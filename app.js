@@ -87,7 +87,8 @@ const FONCTIONS = [
   { cle: 'planning', nom: 'Planning et absences prévues', desc: 'Jours de fermeture et absences planifiées (congés, formations).', defaut: true },
   { cle: 'journal', nom: 'Journal des modifications', desc: 'Historique de qui a saisi ou modifié quoi.', defaut: true },
   { cle: 'messages', nom: 'Messages de la direction sur l’accueil', desc: 'L’administrateur peut afficher un message sur l’accueil des moniteurs.', defaut: true },
-  { cle: 'cantine', nom: 'Cantine (repas)', desc: 'Le moniteur précise si une personne présente mange à la cantine. Ajoute la colonne Repas au tableau de bord et des graphiques de repas (avec prévision du jour) au reporting.', defaut: false }
+  { cle: 'cantine', nom: 'Cantine (repas)', desc: 'Le moniteur précise si une personne présente mange à la cantine. Ajoute la colonne Repas au tableau de bord et des graphiques de repas (avec prévision du jour) au reporting.', defaut: false },
+  { cle: 'prime', nom: 'Primes liées aux statuts', desc: 'Un statut peut ouvrir droit à une prime (nom et montant par journée). Ajoute la colonne Prime au tableau de bord et un indicateur de primes au reporting.', defaut: false }
 ];
 // Colonnes lues dans « presences » : « cantine » seulement si la fonction est activée (la colonne doit alors exister en base)
 const colsPresences = (base) => base + (aFonction('cantine') ? ', cantine' : '');
@@ -104,6 +105,19 @@ function aFonction(cle) {
 // Un statut « compte comme une présence » si c'est « Présent » (statut de base) ou si l'ESAT l'a coché.
 function estPresence(s) { return !!s && ((s.code === 'P' && !s.esat_id) || s.compte_presence === true); }
 function idsPresence(statuts) { return new Set((statuts || []).filter(estPresence).map((x) => x.id)); }
+
+// PRIME : un statut peut ouvrir droit à une prime (nom + montant par journée, colonnes de atelio-v28.sql).
+// Tant que la fonction « prime » n'est pas activée pour l'ESAT, rien n'est lu ni affiché.
+const euros = (n) => nf(n, 2) + ' €';
+const arrondi2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+function statutsPrime(statuts) {
+  if (!aFonction('prime')) return [];
+  return (statuts || []).filter((s) => s.prime === true && Number(s.prime_montant) > 0);
+}
+// Montants des primes par identifiant de statut : { id: montant }
+function primesParStatut(statuts) {
+  return Object.fromEntries(statutsPrime(statuts).map((s) => [s.id, Number(s.prime_montant)]));
+}
 
 function pageAvec(contenu, large) {
   const actif = S.navActif;
@@ -1102,9 +1116,26 @@ async function enregistrerStatut(ctx, nomInput, codeInput) {
   const existeNom = st.statuts.some((s) => (s.esat_id === null || s.esat_id === esatId) && s.id !== edition && norm(s.nom) === norm(nom));
   if (existeNom) return echec('Un statut porte déjà ce nom.');
   const pres = !!st.stPres;
+  const champs = { code, nom, couleur: st.couleur, compte_presence: pres };
+  // Prime : les colonnes ne sont envoyées que si la fonction est activée (atelio-v28.sql lancé)
+  if (aFonction('prime')) {
+    const prime = !!st.stPrime;
+    let montant = null;
+    let nomPrime = null;
+    if (prime) {
+      nomPrime = (st.stPrimeNom || '').trim().slice(0, 40);
+      montant = Number(String(st.stPrimeMontant == null ? '' : st.stPrimeMontant).replace(/\s/g, '').replace(',', '.'));
+      if (!nomPrime) return echec('Donnez un nom à la prime (ex. Prime de formation).');
+      if (!Number.isFinite(montant) || montant <= 0) return echec('Indiquez le montant de la prime par journée, supérieur à 0 (ex. 5,50).');
+      if (montant > 9999.99) return echec('Le montant de la prime est trop élevé.');
+      montant = arrondi2(montant);
+    }
+    champs.prime = prime; champs.prime_nom = nomPrime; champs.prime_montant = montant;
+  }
   const { error } = edition
-    ? await sb.from('statuts').update({ code, nom, couleur: st.couleur, compte_presence: pres }).eq('id', edition).eq('esat_id', esatId)
-    : await sb.from('statuts').insert({ esat_id: esatId, code, nom, couleur: st.couleur, ordre: 100, compte_presence: pres });
+    ? await sb.from('statuts').update(champs).eq('id', edition).eq('esat_id', esatId)
+    : await sb.from('statuts').insert({ esat_id: esatId, ordre: 100, ...champs });
+  if (error && /prime.*(schema cache|does not exist)|(could not find|does not exist).*prime/i.test(error.message || '')) return echec('La base de données n’est pas encore à jour : lancez d’abord le fichier atelio-v28.sql dans Supabase (SQL Editor).');
   if (error && /compte_presence/.test(error.message || '')) return echec('La base de données n’est pas encore à jour : lancez d’abord le fichier atelio-v25.sql dans Supabase (SQL Editor).');
   if (error) return echec((edition ? 'Modification' : 'Ajout') + ' impossible : ' + error.message);
   await ctx.reload();
@@ -1141,8 +1172,17 @@ function blocStatuts(ctx) {
   const faible = contrasteBlanc(st.couleur) < 4.5;
   const dansPalette = COULEURS.some((c) => c.hex.toLowerCase() === st.couleur.toLowerCase());
   const choisir = (hex) => { st.couleur = hex; st.errStatut = ''; st.msgStatut = ''; ctx.redraw(); };
-  const modifier = (s) => { st.edition = s.id; st.stNom = s.nom; st.stCode = s.code; st.stPres = s.compte_presence === true; st.couleur = s.couleur; st.errStatut = ''; st.msgStatut = ''; ctx.redraw(); };
-  const annuler = () => { st.edition = null; st.stNom = ''; st.stCode = ''; st.stPres = false; st.errStatut = ''; st.msgStatut = ''; ctx.redraw(); };
+  const modifier = (s) => {
+    st.edition = s.id; st.stNom = s.nom; st.stCode = s.code; st.stPres = s.compte_presence === true; st.couleur = s.couleur;
+    st.stPrime = s.prime === true; st.stPrimeNom = s.prime_nom || ''; st.stPrimeMontant = s.prime_montant != null ? String(s.prime_montant).replace('.', ',') : '';
+    st.errStatut = ''; st.msgStatut = ''; ctx.redraw();
+  };
+  const annuler = () => { st.edition = null; st.stNom = ''; st.stCode = ''; st.stPres = false; st.stPrime = false; st.stPrimeNom = ''; st.stPrimeMontant = ''; st.errStatut = ''; st.msgStatut = ''; ctx.redraw(); };
+  const avecPrime = aFonction('prime');
+  const primeNom = h('input', { id: 'stPrimeNom', class: 'in', type: 'text', maxlength: '40', value: st.stPrimeNom || '', placeholder: 'ex. Prime de formation' });
+  const primeMontant = h('input', { id: 'stPrimeMontant', class: 'in', type: 'text', inputmode: 'decimal', maxlength: '8', value: st.stPrimeMontant || '', placeholder: 'ex. 5,50' });
+  primeNom.addEventListener('input', () => { st.stPrimeNom = primeNom.value; });
+  primeMontant.addEventListener('input', () => { st.stPrimeMontant = primeMontant.value; });
 
   return h('div', { class: 'card stack' },
     h('h2', {}, 'Statuts de présence de cet ESAT'),
@@ -1155,7 +1195,8 @@ function blocStatuts(ctx) {
       h('p', { class: 'muted' }, 'Le moniteur voit « Présent » et « Absent ». Quand il choisit « Absent », il peut préciser le motif parmi tous les autres statuts : ceux de base et ceux que vous ajoutez ici.'),
       perso.length === 0 ? h('p', { class: 'muted' }, 'Aucun statut spécifique pour l’instant.') : null,
       h('ul', { class: 'list', style: 'gap:10px' }, perso.map((s) => h('li', { class: 'row' },
-        h('span', { class: 'row', style: 'gap:10px;justify-content:flex-start' }, pastille(s), s.compte_presence === true ? h('span', { class: 'tag' }, 'compte comme présence') : null),
+        h('span', { class: 'row', style: 'gap:10px;justify-content:flex-start' }, pastille(s), s.compte_presence === true ? h('span', { class: 'tag' }, 'compte comme présence') : null,
+          avecPrime && s.prime === true ? h('span', { class: 'tag tag-prime', title: 'Ce statut ouvre droit à une prime' }, (s.prime_nom || 'Prime') + ' · ' + euros(s.prime_montant) + ' / jour') : null),
         h('span', { class: 'row', style: 'gap:8px' },
           h('button', { type: 'button', class: 'linkbtn', 'aria-label': 'Modifier le statut ' + s.nom, onClick: () => modifier(s) }, 'Modifier'),
           h('button', { type: 'button', class: 'rm', 'aria-label': 'Supprimer le statut ' + s.nom, onClick: () => supprimerStatut(ctx, s) }, 'Supprimer')))))),
@@ -1167,6 +1208,14 @@ function blocStatuts(ctx) {
       h('label', { class: 'row', style: 'justify-content:flex-start;gap:12px;align-items:flex-start' },
         h('input', { type: 'checkbox', id: 'stPres', class: 'coche', checked: !!st.stPres, onChange: (e) => { st.stPres = e.target.checked; } }),
         h('span', {}, h('strong', {}, 'Compte comme une présence'), h('br'), h('span', { class: 'muted' }, 'Cochez si cette journée doit compter dans les taux de présence et dans le total « Présent » (ex. Formation, Stage). Sinon elle compte comme une absence.'))),
+      avecPrime ? h('div', { class: 'stack', style: 'gap:12px' },
+        h('label', { class: 'row', style: 'justify-content:flex-start;gap:12px;align-items:flex-start' },
+          h('input', { type: 'checkbox', id: 'stPrime', class: 'coche', checked: !!st.stPrime, onChange: (e) => { st.stPrime = e.target.checked; ctx.redraw(); } }),
+          h('span', {}, h('strong', {}, 'Ce statut ouvre droit à une prime'), h('br'), h('span', { class: 'muted' }, 'Chaque journée saisie avec ce statut ajoute la prime ci-dessous. Le total par personne apparaît dans la colonne « Prime » du tableau de bord, et le reporting en fait un indicateur.'))),
+        st.stPrime ? h('div', { class: 'fields' },
+          h('div', { style: 'flex:2 1 220px' }, h('label', { class: 'lbl', for: 'stPrimeNom' }, 'Nom de la prime'), primeNom),
+          h('div', { style: 'flex:1 1 160px' }, h('label', { class: 'lbl', for: 'stPrimeMontant' }, 'Montant par journée (€)'), primeMontant)) : null,
+        st.stPrime ? h('p', { class: 'muted' }, 'Si vous changez le montant plus tard, il s’applique à toutes les journées de ce statut, y compris celles des mois passés.') : null) : null,
       h('div', { class: 'stack', style: 'gap:10px' },
         h('span', { class: 'lbl', id: 'couleurLbl', style: 'margin:0' }, 'Couleur'),
         h('div', { class: 'chips', role: 'group', 'aria-labelledby': 'couleurLbl', style: 'gap:12px' },
@@ -1234,7 +1283,7 @@ function vueAdmin() {
         const nb = a.profils.filter((p) => p.esat_id === e.id).length;
         return h('li', {}, h('button', {
           type: 'button', class: 'esatbtn' + (e.id === a.sel ? ' on' : ''), 'aria-pressed': String(e.id === a.sel),
-          onClick: () => { a.sel = e.id; a.errStatut = ''; a.msgStatut = ''; a.stNom = ''; a.stCode = ''; a.edition = null; vueAdmin(); }
+          onClick: () => { a.sel = e.id; a.errStatut = ''; a.msgStatut = ''; a.stNom = ''; a.stCode = ''; a.stPres = false; a.stPrime = false; a.stPrimeNom = ''; a.stPrimeMontant = ''; a.edition = null; vueAdmin(); }
         }, h('span', {}, e.nom), h('small', {}, nb + (nb > 1 ? ' comptes' : ' compte'))));
       }))
     ),
@@ -1417,8 +1466,12 @@ async function construireClasseur(o) {
   const PREM_JOUR = 4;                       // colonne D
   const DERN_JOUR = PREM_JOUR + n - 1;
   const PREM_TOT = DERN_JOUR + 1;
-  const nbTot = o.colsTot.length + 1;        // + « Non saisi »
+  const primes = o.primes && o.primes.length ? o.primes : null;   // statuts qui ouvrent droit à une prime
+  const nbTot = o.colsTot.length + 1 + (primes ? 1 : 0);        // + « Non saisi » (+ « Prime »)
   const DERN = PREM_TOT + nbTot - 1;
+  const COL_MANQUE = PREM_TOT + o.colsTot.length;               // colonne « Non saisi »
+  const COL_PRIME = primes ? COL_MANQUE + 1 : 0;                // colonne « Prime (€) » (dernière)
+  const FMT_EUROS = '#,##0.00 "€"';
   const L = lettreColonne;
   const fin = { style: 'thin', color: { argb: 'FFD9D9DE' } };
   const bordure = { top: fin, left: fin, bottom: fin, right: fin };
@@ -1480,6 +1533,11 @@ async function construireClasseur(o) {
     entete(ws.getCell(4, PREM_TOT + i), t, i === 0 ? 'FF2F7B3A' : MARQUE);
     ws.getCell(5, PREM_TOT + i).border = bordure;
   });
+  if (primes) {
+    ws.mergeCells(4, COL_PRIME, 5, COL_PRIME);
+    entete(ws.getCell(4, COL_PRIME), 'Prime (€)', MARQUE);
+    ws.getCell(5, COL_PRIME).border = bordure;
+  }
 
   // Largeurs
   ws.getColumn(1).width = 18; ws.getColumn(2).width = 18; ws.getColumn(3).width = 16;
@@ -1535,8 +1593,16 @@ async function construireClasseur(o) {
       cell.value = formuleTot(i, r, o.somme(col, l.cpt));
       styleTot(cell);
     });
-    ws.getCell(r, DERN).value = l.manque;
-    styleTot(ws.getCell(r, DERN));
+    ws.getCell(r, COL_MANQUE).value = l.manque;
+    styleTot(ws.getCell(r, COL_MANQUE));
+    if (primes) {
+      const plage = L(PREM_JOUR) + r + ':' + L(DERN_JOUR) + r;
+      const cp = ws.getCell(r, COL_PRIME);
+      // formule : nombre de journées de chaque statut à prime x son montant (se recalcule si on corrige une case)
+      cp.value = { formula: primes.map((s) => 'COUNTIF(' + plage + ',"' + critere(s.nom) + '")*' + Number(s.prime_montant)).join('+'), result: l.prime || 0 };
+      styleTot(cp);
+      cp.numFmt = FMT_EUROS;
+    }
     ws.getRow(r).height = 24;
     r++;
   });
@@ -1560,7 +1626,11 @@ async function construireClasseur(o) {
       const c = ws.getCell(r, PREM_TOT + i);
       c.value = { formula: 'SUM(' + L(PREM_TOT + i) + '6:' + L(PREM_TOT + i) + dernLigne + ')', result: o.somme(col, totCpt) };
     });
-    ws.getCell(r, DERN).value = { formula: 'SUM(' + L(DERN) + '6:' + L(DERN) + dernLigne + ')', result: totManque };
+    ws.getCell(r, COL_MANQUE).value = { formula: 'SUM(' + L(COL_MANQUE) + '6:' + L(COL_MANQUE) + dernLigne + ')', result: totManque };
+    if (primes) {
+      ws.getCell(r, COL_PRIME).value = { formula: 'SUM(' + L(COL_PRIME) + '6:' + L(COL_PRIME) + dernLigne + ')', result: arrondi2(o.lignes.reduce((t, l) => t + (l.prime || 0), 0)) };
+      ws.getCell(r, COL_PRIME).numFmt = FMT_EUROS;
+    }
     for (let c = 1; c <= DERN; c++) {
       const cell = ws.getCell(r, c);
       cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE9E9EC' } };
@@ -1575,23 +1645,26 @@ async function construireClasseur(o) {
   // Feuille « Synthèse par atelier » (vue de tous les ateliers)
   if (o.synthese && o.synthese.length) {
     const sy = wb.addWorksheet('Synthèse par atelier', { views: [{ state: 'frozen', ySplit: 3 }], pageSetup: { orientation: 'landscape', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 } });
-    sy.mergeCells(1, 1, 1, 2 + libellesTot.length);
+    const nbColsSy = 2 + libellesTot.length + (primes ? 1 : 0);   // + « Prime (€) » à la fin
+    const COL_PRIME_SY = 3 + libellesTot.length;
+    sy.mergeCells(1, 1, 1, nbColsSy);
     sy.getCell(1, 1).value = o.esat + ' · Synthèse par atelier · ' + mois;
     sy.getCell(1, 1).font = { size: 16, bold: true };
     sy.getRow(1).height = 26;
-    const ent = ['Atelier', 'Effectif'].concat(libellesTot);
+    const ent = ['Atelier', 'Effectif'].concat(libellesTot, primes ? ['Prime (€)'] : []);
     ent.forEach((t, i) => { entete(sy.getCell(3, i + 1), t, i >= 2 && i === 2 ? 'FF2F7B3A' : MARQUE); });
     sy.getColumn(1).width = 26; sy.getColumn(2).width = 12;
-    for (let i = 0; i < libellesTot.length; i++) sy.getColumn(3 + i).width = 15;
-    const totSy = { eff: 0, cpt: {}, manque: 0 };
+    for (let i = 0; i < nbColsSy - 2; i++) sy.getColumn(3 + i).width = 15;
+    const totSy = { eff: 0, cpt: {}, manque: 0, prime: 0 };
     o.synthese.forEach((a, k) => {
       const rr = 4 + k;
       sy.getCell(rr, 1).value = a.atelier; sy.getCell(rr, 1).font = { bold: true };
       sy.getCell(rr, 2).value = a.effectif;
       o.colsTot.forEach((col, i) => { sy.getCell(rr, 3 + i).value = o.somme(col, a.cpt); });
       sy.getCell(rr, 3 + o.colsTot.length).value = a.manque;
-      for (let c = 1; c <= 2 + libellesTot.length; c++) { sy.getCell(rr, c).border = bordure; if (c > 1) sy.getCell(rr, c).alignment = { horizontal: 'center' }; }
-      totSy.eff += a.effectif; totSy.manque += a.manque;
+      if (primes) { sy.getCell(rr, COL_PRIME_SY).value = a.prime || 0; sy.getCell(rr, COL_PRIME_SY).numFmt = FMT_EUROS; }
+      for (let c = 1; c <= nbColsSy; c++) { sy.getCell(rr, c).border = bordure; if (c > 1) sy.getCell(rr, c).alignment = { horizontal: 'center' }; }
+      totSy.eff += a.effectif; totSy.manque += a.manque; totSy.prime += a.prime || 0;
       Object.keys(a.cpt).forEach((q) => { totSy.cpt[q] = (totSy.cpt[q] || 0) + a.cpt[q]; });
     });
     const rt = 4 + o.synthese.length;
@@ -1601,7 +1674,11 @@ async function construireClasseur(o) {
       const res = i < o.colsTot.length ? o.somme(o.colsTot[i], totSy.cpt) : totSy.manque;
       sy.getCell(rt, 3 + i).value = { formula: 'SUM(' + L(3 + i) + '4:' + L(3 + i) + (rt - 1) + ')', result: res };
     }
-    for (let c = 1; c <= 2 + libellesTot.length; c++) {
+    if (primes) {
+      sy.getCell(rt, COL_PRIME_SY).value = { formula: 'SUM(' + L(COL_PRIME_SY) + '4:' + L(COL_PRIME_SY) + (rt - 1) + ')', result: arrondi2(totSy.prime) };
+      sy.getCell(rt, COL_PRIME_SY).numFmt = FMT_EUROS;
+    }
+    for (let c = 1; c <= nbColsSy; c++) {
       const cell = sy.getCell(rt, c);
       cell.font = { bold: true }; cell.border = bordure; cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE9E9EC' } };
       if (c > 1) cell.alignment = { horizontal: 'center' };
@@ -1631,6 +1708,7 @@ async function construireClasseur(o) {
     '« Non précisé » : absence sans motif détaillé.',
     'Les totaux par ligne se recalculent si vous corrigez une case à la main (la colonne « Non saisi » est fixe).'
   ];
+  if (primes) notes.push('« Prime (€) » : chaque journée avec un statut qui ouvre droit à une prime ajoute son montant (' + primes.map((s) => (s.prime_nom || 'Prime') + ' pour « ' + s.nom + ' » : ' + euros(s.prime_montant) + ' par journée').join(' ; ') + ').');
   notes.forEach((t, k) => { lg.getCell(5 + o.statuts.length + k, 1).value = t; lg.getCell(5 + o.statuts.length + k, 1).font = { color: { argb: GRIS } }; });
   return wb;
 }
@@ -1673,20 +1751,23 @@ function vueAdminEsat() {
 
   const gens = d.travailleurs.filter((w) => w.actif || info.some((x) => d.pres[w.id + '|' + x.iso]))
     .sort((a, b) => a.nom.localeCompare(b.nom, 'fr') || a.prenom.localeCompare(b.prenom, 'fr'));
+  const primesStatut = primesParStatut(d.statuts);   // { id du statut : montant par journée }
+  const avecPrime = Object.keys(primesStatut).length > 0;
   const details = gens.map((w) => {
     const cpt = {};
-    let manque = 0; let repas = 0;
+    let manque = 0; let repas = 0; let prime = 0; let nbPrime = 0;
     const cells = info.map((x) => {
       const sid = d.pres[w.id + '|' + x.iso];
       const s = sid ? parId[sid] : null;
       if (s && idsP.has(s.id) && d.cant && d.cant[w.id + '|' + x.iso]) repas++;
+      if (s && primesStatut[s.id]) { prime += primesStatut[s.id]; nbPrime++; }
       const cr = creneau(w, x.iso);
       const off = !s && !x.we && !cr;   // ne travaille pas ce jour-là (horaires)
       if (s) cpt[s.id] = (cpt[s.id] || 0) + 1;
       else if (!x.we && !off && x.j <= jusqua) manque++;
       return { x, s, off, cr };
     });
-    return { w, cells, cpt, manque, repas };
+    return { w, cells, cpt, manque, repas, prime: arrondi2(prime), nbPrime };
   });
   const avecRepas = aFonction('cantine');
 
@@ -1699,7 +1780,8 @@ function vueAdminEsat() {
   const somme = (c, cpt) => c.ids.reduce((tot, id) => tot + (cpt[id] || 0), 0);
   d.calc = { info, details, colsTot, somme };
   const entetesTotaux = colsTot.map((c) => h('th', { class: 'tot' }, c.label))
-    .concat([h('th', { class: 'tot', title: 'Jours du lundi au vendredi sans statut saisi' }, 'Non saisi'), avecRepas ? h('th', { class: 'tot', title: 'Repas pris à la cantine dans le mois' }, 'Repas') : null]);
+    .concat([h('th', { class: 'tot', title: 'Jours du lundi au vendredi sans statut saisi' }, 'Non saisi'), avecRepas ? h('th', { class: 'tot', title: 'Repas pris à la cantine dans le mois' }, 'Repas') : null,
+      avecPrime ? h('th', { class: 'tot', title: 'Total des primes du mois : chaque journée avec un statut qui ouvre droit à une prime' }, 'Prime') : null]);
   const entetesJours = info.map((x) => h('th', { class: x.we ? 'we' : '', title: x.ferie || null }, h('div', {}, x.lettre), h('div', {}, String(x.j))));
 
   const cellulesJours = (l) => l.cells.map(({ x, s, off, cr }) => s
@@ -1711,7 +1793,8 @@ function vueAdminEsat() {
   const totauxLigne = (l) => [
     colsTot.map((c) => h('td', { class: 'tot' }, String(somme(c, l.cpt)))),
     h('td', { class: 'tot' }, String(l.manque)),
-    avecRepas ? h('td', { class: 'tot' }, String(l.repas || 0)) : null
+    avecRepas ? h('td', { class: 'tot' }, String(l.repas || 0)) : null,
+    avecPrime ? h('td', { class: 'tot', title: (l.nbPrime || 0) + ' journée' + (l.nbPrime > 1 ? 's' : '') + ' avec prime' }, l.prime ? euros(l.prime) : '—') : null
   ];
   const nomFichier = (suffixe) => 'atelio-presences-' + d.annee + '-' + String(d.mois + 1).padStart(2, '0') + '-' + suffixe + '.xlsx';
 
@@ -1739,7 +1822,8 @@ function vueAdminEsat() {
       d, esat: d.esat, annee: d.annee, mois: d.mois, info, colsTot, somme, statuts: d.statuts, jusqua, idPresent: idsP,
       vue: 'Atelier : ' + atelier.nom, libelleTotal: 'Total atelier',
       nomFichier: nomFichier(atelier.nom.normalize('NFD').replace(/[^\w]+/g, '-').toLowerCase()),
-      lignes: lignes.map((l) => ({ atelier: atelier.nom, nom: l.w.nom, prenom: l.w.prenom, cells: l.cells, cpt: l.cpt, manque: l.manque })),
+      lignes: lignes.map((l) => ({ atelier: atelier.nom, nom: l.w.nom, prenom: l.w.prenom, cells: l.cells, cpt: l.cpt, manque: l.manque, prime: l.prime })),
+      primes: avecPrime ? statutsPrime(d.statuts) : null,
       synthese: null
     });
   } else {
@@ -1753,12 +1837,12 @@ function vueAdminEsat() {
         return { x, saisis, presents, total: attendus, valide: !!d.valid[a.id + '|' + x.iso] };
       });
       const cpt = {};
-      let manque = 0; let repas = 0;
+      let manque = 0; let repas = 0; let prime = 0; let nbPrime = 0;
       membres.forEach((l) => {
         Object.keys(l.cpt).forEach((k) => { cpt[k] = (cpt[k] || 0) + l.cpt[k]; });
-        manque += l.manque; repas += l.repas || 0;
+        manque += l.manque; repas += l.repas || 0; prime += l.prime || 0; nbPrime += l.nbPrime || 0;
       });
-      return { a, membres, jours, cpt, manque, repas, total: membres.length };
+      return { a, membres, jours, cpt, manque, repas, prime: arrondi2(prime), nbPrime, total: membres.length };
     });
     const totalJours = info.map((x, i) => {
       const saisis = parAtelier.reduce((t, l) => t + l.jours[i].saisis, 0);
@@ -1768,11 +1852,11 @@ function vueAdminEsat() {
       return { x, saisis, presents, total, valide };
     });
     const totalCpt = {};
-    let totalManque = 0; let totalRepas = 0;
+    let totalManque = 0; let totalRepas = 0; let totalPrime = 0; let totalNbPrime = 0;
     let totalEffectif = 0;
     parAtelier.forEach((l) => {
       Object.keys(l.cpt).forEach((k) => { totalCpt[k] = (totalCpt[k] || 0) + l.cpt[k]; });
-      totalManque += l.manque; totalRepas += l.repas || 0;
+      totalManque += l.manque; totalRepas += l.repas || 0; totalPrime += l.prime || 0; totalNbPrime += l.nbPrime || 0;
       totalEffectif += l.total;
     });
 
@@ -1809,7 +1893,7 @@ function vueAdminEsat() {
       h('td', { class: 's s2' }, 'Effectif : ' + totalEffectif),
       h('td', { class: 's s3 sl' }, ''),
       totalJours.map(cellule),
-      totauxLigne({ cpt: totalCpt, manque: totalManque, repas: totalRepas })));
+      totauxLigne({ cpt: totalCpt, manque: totalManque, repas: totalRepas, prime: arrondi2(totalPrime), nbPrime: totalNbPrime })));
 
     tableau = h('div', { class: 'scroll' }, h('table', { class: 'cal' },
       h('caption', { class: 'sr' }, 'Présences de tous les ateliers et de leurs travailleurs, ' + libelleMois(d.annee, d.mois)),
@@ -1821,8 +1905,9 @@ function vueAdminEsat() {
       d, esat: d.esat, annee: d.annee, mois: d.mois, info, colsTot, somme, statuts: d.statuts, jusqua, idPresent: idsP,
       vue: 'Tous les ateliers', libelleTotal: 'Total ESAT',
       nomFichier: nomFichier('tous-les-ateliers'),
-      lignes: parAtelier.flatMap((l) => l.membres.map((m) => ({ atelier: l.a.nom, nom: m.w.nom, prenom: m.w.prenom, cells: m.cells, cpt: m.cpt, manque: m.manque }))),
-      synthese: parAtelier.map((l) => ({ atelier: l.a.nom, effectif: l.total, cpt: l.cpt, manque: l.manque }))
+      lignes: parAtelier.flatMap((l) => l.membres.map((m) => ({ atelier: l.a.nom, nom: m.w.nom, prenom: m.w.prenom, cells: m.cells, cpt: m.cpt, manque: m.manque, prime: m.prime }))),
+      primes: avecPrime ? statutsPrime(d.statuts) : null,
+      synthese: parAtelier.map((l) => ({ atelier: l.a.nom, effectif: l.total, cpt: l.cpt, manque: l.manque, prime: l.prime }))
     });
   }
 
@@ -2989,8 +3074,10 @@ function calculerReporting(r) {
 
   const mois6 = Array.from({ length: MOIS_COURTS_NB }, (_, i) => {
     const dt = new Date(r.annee, r.mois - (MOIS_COURTS_NB - 1) + i, 1);
-    return { a: dt.getFullYear(), m: dt.getMonth(), cle: cleMois(dt.getFullYear(), dt.getMonth()), saisies: 0, presents: 0, repas: 0, cpt: {}, jours: new Set(), taux: null };
+    return { a: dt.getFullYear(), m: dt.getMonth(), cle: cleMois(dt.getFullYear(), dt.getMonth()), saisies: 0, presents: 0, repas: 0, prime: 0, nbPrime: 0, cpt: {}, jours: new Set(), taux: null };
   });
+  const primeStat = primesParStatut(r.statuts);      // { id du statut : montant par journée }
+  const parPrime = {}; const atePrime = {}; const benef = new Set();
   const parCle = Object.fromEntries(mois6.map((x) => [x.cle, x]));
   const cible = cleMois(r.annee, r.mois);
   const jours = {}; const ateStat = {}; const persStat = {};
@@ -3005,6 +3092,8 @@ function calculerReporting(r) {
     mm.saisies++; if (estP) mm.presents++;
     if (estP && p.cantine === true) mm.repas++;
     mm.cpt[s.id] = (mm.cpt[s.id] || 0) + 1;
+    const mont = primeStat[s.id] || 0;
+    if (mont) { mm.prime += mont; mm.nbPrime++; }
     mm.jours.add(p.jour);
     const g = dateDepuisISO(p.jour).getDay();
     semBrut[g].saisies++; if (!estP) semBrut[g].abs++;
@@ -3015,12 +3104,16 @@ function calculerReporting(r) {
     const at = atelierDe[p.travailleur_id];
     const a = ateStat[at] || (ateStat[at] = { saisies: 0, presents: 0, cpt: {} });
     a.saisies++; if (estP) a.presents++; a.cpt[s.id] = (a.cpt[s.id] || 0) + 1;
+    if (mont) {
+      const q = parPrime[s.id] || (parPrime[s.id] = { jours: 0, montant: 0 });
+      q.jours++; q.montant += mont; benef.add(p.travailleur_id); atePrime[at] = (atePrime[at] || 0) + mont;
+    }
     if (!estP) {
       const q = persStat[p.travailleur_id] || (persStat[p.travailleur_id] = { abs: 0, cpt: {} });
       q.abs++; q.cpt[s.id] = (q.cpt[s.id] || 0) + 1;
     }
   });
-  mois6.forEach((x) => { x.taux = x.saisies ? x.presents / x.saisies : null; });
+  mois6.forEach((x) => { x.taux = x.saisies ? x.presents / x.saisies : null; x.prime = arrondi2(x.prime); });
   const idxMois = mois6.length - 1;
   const courant = mois6[idxMois]; const precedent = mois6[idxMois - 1];
 
@@ -3068,6 +3161,10 @@ function calculerReporting(r) {
 
   return {
     ...r, mois6, idxMois, courant, precedent, statutP, statutA, statutsAbs, couleurP: statutP ? statutP.couleur : '#2F7B3A', couleurA: statutA ? statutA.couleur : '#B34700',
+    avecPrime: Object.keys(primeStat).length > 0,
+    primesStats: statutsPrime(r.statuts).map((s) => ({ s, jours: (parPrime[s.id] || {}).jours || 0, montant: arrondi2((parPrime[s.id] || {}).montant) })),
+    primeAteliers: r.ateliers.map((a) => ({ id: a.id, nom: a.nom, montant: arrondi2(atePrime[a.id]) })).filter((x) => x.montant > 0).sort((a, b) => b.montant - a.montant || a.nom.localeCompare(b.nom, 'fr')),
+    primeBenef: benef.size,
     prevision: calculerPrevisionRepas(r), jours: listeJours, ateliersStats, attendues, nonValidees, semaine, suivi, sansSaisie, termine, premier,
     cloture: r.clotures[premier] || null,
     nbAbs: courant.saisies - courant.presents, nbAbsPrec: precedent ? precedent.saisies - precedent.presents : null
@@ -3210,6 +3307,50 @@ function grapheRepasJours(r) {
   }, 'Repas jour par jour en ' + libelleMois(r.annee, r.mois));
 }
 
+// ---------------------------------------------------------------------
+// PRIMES : indicateur, graphique par mois et détail du mois (statuts qui ouvrent droit à une prime)
+// ---------------------------------------------------------------------
+const COULEUR_PRIME = '#8A5A00';
+const eurosCourt = (n) => (Number.isInteger(arrondi2(n)) ? nf(n, 0) + ' €' : euros(n));
+
+// Primes par mois (6 derniers mois)
+function graphePrimesMois(r) {
+  const totaux = r.mois6.map((x) => x.prime);
+  return graphique((w, o) => {
+    const H = 250;
+    const svg = sv('svg', { width: w, height: H, viewBox: `0 0 ${w} ${H}`, class: 'svg' });
+    const y = axeY(svg, w, H, echelle(Math.max(...totaux, 0)));
+    const bande = (w - M.g - M.d) / r.mois6.length;
+    const lc = Math.min(24, bande * 0.5);
+    r.mois6.forEach((x, i) => {
+      const cx = M.g + bande * (i + 0.5);
+      svg.append(sv('text', { x: cx, y: H - 8, 'text-anchor': 'middle', class: 'ax' }, moisCourt(x.a, x.m, x.m === 0 || i === 0)));
+      const hh = Math.max(x.prime > 0 ? 2 : 0, y(0) - y(x.prime));
+      const el = sv('path', { d: rectBout(cx - lc / 2, y(0) - hh, lc, hh, 'haut'), fill: COULEUR_PRIME });
+      sensible(el, (px, py) => o.montrer(px, py, libelleMois(x.a, x.m), [{ couleur: COULEUR_PRIME, valeur: euros(x.prime), libelle: 'de primes' }],
+        'En ' + minuscule(libelleMois(x.a, x.m)) + ', ' + euros(x.prime) + ' de primes pour ' + nf(x.nbPrime) + ' journée' + (x.nbPrime > 1 ? 's' : '') + ' avec prime.'), o);
+      el.setAttribute('aria-label', libelleMois(x.a, x.m) + ' : ' + euros(x.prime) + ' de primes');
+      svg.append(el);
+      if (x.prime > 0) svg.append(sv('text', { x: cx, y: y(x.prime) - 8, 'text-anchor': 'middle', class: 'val' }, eurosCourt(x.prime)));
+    });
+    return svg;
+  }, 'Primes par mois sur six mois : ' + r.mois6.map((x) => libelleMois(x.a, x.m) + ' ' + euros(x.prime)).join(', '));
+}
+
+// Détail du mois : par prime (journées et montant), puis par atelier
+function blocPrimesDetail(c) {
+  if (!c.courant.nbPrime) return h('p', { class: 'muted' }, 'Aucune prime ce mois-ci : aucune journée n’a été saisie avec un statut qui ouvre droit à une prime.');
+  const max = Math.max(1, ...c.primeAteliers.map((a) => a.montant));
+  return h('div', { class: 'stack', style: 'gap:14px' },
+    h('div', { class: 'scroll' }, h('table', { class: 'tbl' },
+      h('thead', {}, h('tr', {}, ['Prime', 'Statut', 'Journées', 'Montant'].map((t) => h('th', {}, t)))),
+      h('tbody', {}, c.primesStats.map((q) => h('tr', {},
+        h('td', {}, q.s.prime_nom || 'Prime'), h('td', {}, q.s.nom + ' · ' + euros(q.s.prime_montant) + ' / jour'), h('td', {}, nf(q.jours)), h('td', {}, euros(q.montant))))))),
+    c.primeAteliers.length > 1 ? h('div', { class: 'stack', style: 'gap:10px' }, c.primeAteliers.map((a) => h('div', { class: 'stack', style: 'gap:4px' },
+      h('div', { class: 'row' }, h('span', {}, a.nom), h('strong', {}, euros(a.montant))),
+      h('div', { class: 'bar', 'aria-hidden': 'true' }, h('div', { style: 'width:' + Math.round((a.montant / max) * 100) + '%;background:' + COULEUR_PRIME }))))) : null);
+}
+
 function phrasesCles(c) {
   const p = [];
   const mc = c.courant; const lib = minuscule(libelleMois(c.annee, c.mois));
@@ -3231,6 +3372,7 @@ function phrasesCles(c) {
     const bas = avecTaux[avecTaux.length - 1]; const haut = avecTaux[0];
     if ((haut.taux - bas.taux) * 100 >= 5) p.push('L’atelier « ' + bas.nom + ' » a le taux de présence le plus bas du mois (' + pct(bas.taux, 0) + '), contre ' + pct(haut.taux, 0) + ' pour « ' + haut.nom + ' ».');
   }
+  if (c.avecPrime && mc.nbPrime > 0) p.push('Les primes de ' + lib + ' s’élèvent à ' + euros(mc.prime) + ' (' + nf(mc.nbPrime) + ' journée' + (mc.nbPrime > 1 ? 's' : '') + ' avec prime, ' + nf(c.primeBenef) + ' personne' + (c.primeBenef > 1 ? 's' : '') + ').');
   if (c.nonValidees > 0) p.push(nf(c.nonValidees) + ' journée' + (c.nonValidees > 1 ? 's' : '') + ' d’atelier ' + (c.nonValidees > 1 ? 'restent' : 'reste') + ' à valider par les moniteurs.');
   return p;
 }
@@ -3350,6 +3492,11 @@ function vueReporting() {
     aFonction('cantine') ? tuile('Repas servis', nf(mc.repas),
       c.termine && c.precedent && c.precedent.saisies ? deltaTexte(mc.repas - c.precedent.repas, '', true, prevLib, 0) : (c.termine ? null : { sens: 'neutre', texte: 'mois en cours' }),
       miniCourbe(c.mois6.map((x) => (x.saisies ? x.repas : null)), COULEUR_REPAS)) : null,
+    c.avecPrime ? tuile('Primes du mois', euros(mc.prime),
+      c.termine && c.precedent && c.precedent.saisies
+        ? (Math.abs(mc.prime - c.precedent.prime) < 0.005 ? { sens: 'neutre', texte: '→ stable vs ' + prevLib } : { sens: 'neutre', texte: (mc.prime > c.precedent.prime ? '▲ +' : '▼ −') + euros(Math.abs(mc.prime - c.precedent.prime)) + ' vs ' + prevLib })
+        : (c.termine ? null : { sens: 'neutre', texte: 'mois en cours' }),
+      miniCourbe(c.mois6.map((x) => (x.saisies ? x.prime : null)), COULEUR_PRIME)) : null,
     tuile('Journées validées', c.attendues ? pct((c.attendues - c.nonValidees) / c.attendues, 0) : '—',
       c.attendues ? { sens: c.nonValidees ? 'mauvais' : 'bon', texte: c.nonValidees ? nf(c.nonValidees) + ' à valider' : '✓ tout est validé' } : null, null));
 
@@ -3372,6 +3519,10 @@ function vueReporting() {
     carte('Repas à prévoir', 'Estimation d’après les présences et les habitudes', blocPrevisionRepas(c), null, 'c4'),
     carte('Repas servis par jour', lib + ' · jours avec saisie', grapheRepasJours(c), repasJoursTable, 'c8'),
     carte('Repas servis par mois', '6 derniers mois', grapheRepasMois(c), repasMoisTable, 'c12')] : [];
+  const primeMoisTable = donnees(['Mois', 'Primes', 'Journées avec prime'], c.mois6.map((x) => [libelleMois(x.a, x.m), euros(x.prime), nf(x.nbPrime)]));
+  const cartesPrime = c.avecPrime ? [
+    carte('Primes par mois', 'Montant en euros, 6 derniers mois', graphePrimesMois(c), primeMoisTable, 'c6'),
+    carte('Primes du mois', lib + ' · par prime et par atelier', blocPrimesDetail(c), null, 'c6')] : [];
   const graphes = vide
     ? h('div', { class: 'stack' }, h('section', { class: 'card' }, h('p', {}, 'Aucune présence n’a été saisie en ' + minuscule(lib) + '. Les graphiques apparaîtront dès les premières saisies des moniteurs.')),
         aFonction('cantine') ? h('div', { class: 'rgrid' }, carte('Repas à prévoir', 'Estimation d’après les présences et les habitudes', blocPrevisionRepas(c), null, 'c6')) : null)
@@ -3384,6 +3535,7 @@ function vueReporting() {
         carte('Absences par motif', 'Jours d’absence, 6 derniers mois', grapheAbsencesMois(c), h('div', { class: 'stack' }, legendeStatuts(c.statutsAbs), absTable), 'c6'),
         carte('Absences selon le jour de la semaine', 'Part des saisies en absence · 6 derniers mois', grapheSemaine(c), semaineTable, 'c6'),
         carte('Personnes à accompagner', 'Les plus de jours d’absence en ' + minuscule(lib), tableauSuivi(c), null, 'c6'),
+        ...cartesPrime,
         ...cartesCantine);
 
   render(pageAvec([
@@ -3406,7 +3558,7 @@ function vueReporting() {
       kpis,
       graphes,
       h('div', { class: 'noprint' }, blocCloture(c)),
-      h('p', { class: 'muted' }, 'Définitions : taux de présence = journées « Présent » ÷ journées renseignées. Seuls les jours où au moins une personne a été renseignée comptent. Les journées d’atelier à valider = jours avec saisie × ateliers ayant des travailleurs actifs.'))
+      h('p', { class: 'muted' }, 'Définitions : taux de présence = journées « Présent » ÷ journées renseignées. Seuls les jours où au moins une personne a été renseignée comptent. Les journées d’atelier à valider = jours avec saisie × ateliers ayant des travailleurs actifs.' + (c.avecPrime ? ' Primes = nombre de journées saisies avec un statut qui ouvre droit à une prime × le montant par journée défini pour ce statut (le montant actuel s’applique à tous les mois affichés).' : '')))
   ], true));
 }
 
