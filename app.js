@@ -948,11 +948,13 @@ function vueMoniteur() {
       h('p', { class: 'muted' }, 'La direction de votre ESAT doit d’abord ajouter les travailleurs de l’atelier.'))]));
   }
 
-  // Le moniteur ne voit que « Présent » et « Absent ». « Absent » ouvre la liste des motifs
-  // (tous les autres statuts de l'ESAT : Congés payés, Maladie, statuts personnalisés...).
+  // Le moniteur voit « Présent » et « Absent », avec une liste de motifs facultative à côté :
+  //  - « Présent » : les statuts qui comptent comme une présence (ex. Formation, Stage), cochés par la direction ;
+  //  - « Absent » : tous les autres statuts (Congés payés, Maladie, statuts personnalisés...).
   const sP = m.statuts.find((s) => s.code === 'P' && !s.esat_id);
   const sA = m.statuts.find((s) => s.code === 'A' && !s.esat_id);
-  const motifs = m.statuts.filter((s) => s !== sP);
+  const motifsPresence = m.statuts.filter((s) => s !== sP && estPresence(s));
+  const motifsAbsence = m.statuts.filter((s) => s !== sP && !estPresence(s));
 
   const bouton = (s, texte, onClick, selectionne) => h('button', {
     type: 'button', class: 'st' + (selectionne ? ' sel' : ''),
@@ -976,22 +978,27 @@ function vueMoniteur() {
         h('td', { colspan: avecCantine ? '3' : '2' }, h('div', { class: 'opts', role: 'group', 'aria-label': 'Statut de ' + nomW },
           m.statuts.map((s) => bouton(s, s.nom, () => choisirStatut(w.id, s.id), cur === s)))));
     }
-    const present = cur === sP;
-    const absent = !!cur && cur !== sP;
+    const present = !!cur && estPresence(cur);   // « Présent » ou un statut qui compte comme une présence (ex. Formation)
+    const absent = !!cur && !present;
     const idPrevu = m.prevu[w.id];
     const sPrevu = idPrevu && !cur ? m.statuts.find((s) => s.id === idPrevu) : null;
     const motif = absent
       ? h('select', {
           class: 'in motif', 'aria-label': 'Motif de l’absence de ' + nomW, disabled: fige,
           onChange: (e) => choisirStatut(w.id, e.target.value)
-        }, motifs.map((s) => h('option', { value: s.id, selected: s === cur }, s === sA ? 'Non précisé' : s.nom)))
+        }, motifsAbsence.map((s) => h('option', { value: s.id, selected: s === cur }, s === sA ? 'Non précisé' : s.nom)))
+      : present && motifsPresence.length
+      ? h('select', {
+          class: 'in motif', 'aria-label': 'Motif de présence de ' + nomW, disabled: fige,
+          onChange: (e) => choisirStatut(w.id, e.target.value)
+        }, [sP].concat(motifsPresence).map((s) => h('option', { value: s.id, selected: s === cur }, s === sP ? 'Sans motif' : s.nom)))
       : (sPrevu
         ? h('div', { class: 'prevu' }, h('span', {}, 'Prévu : ' + (sPrevu === sA ? 'Absent' : sPrevu.nom)),
             h('button', { type: 'button', class: 'linkbtn', disabled: fige, onClick: () => choisirStatut(w.id, sPrevu.id) }, 'Confirmer'))
         : h('span', { class: 'vide-motif' }, '—'));
     return h('tr', { class: absent ? 'absent' : '' }, identite,
       h('td', {}, h('div', { class: 'opts', role: 'group', 'aria-label': 'Présence de ' + nomW },
-        bouton(sP, 'Présent', () => choisirStatut(w.id, sP.id), present),
+        bouton(sP, 'Présent', () => { if (!present) choisirStatut(w.id, sP.id); }, present),
         bouton(sA, 'Absent', () => { if (!absent) choisirStatut(w.id, sA.id); }, absent))),
       h('td', {}, motif),
       avecCantine ? h('td', {}, estPresence(cur)
@@ -1006,7 +1013,7 @@ function vueMoniteur() {
 
   const tableau = h('div', { class: 'scroll' }, h('table', { class: 'tbl saisie' },
     h('caption', { class: 'sr' }, 'Présences de l’atelier ' + m.atelier + ', ' + dateLongue(m.jour)),
-    h('thead', {}, h('tr', {}, h('th', {}, 'Nom'), h('th', {}, 'Prénom'), h('th', {}, 'Présence'), h('th', {}, 'Motif de l’absence'), avecCantine ? h('th', {}, 'Cantine') : null)),
+    h('thead', {}, h('tr', {}, h('th', {}, 'Nom'), h('th', {}, 'Prénom'), h('th', {}, 'Présence'), h('th', {}, 'Motif (si besoin)'), avecCantine ? h('th', {}, 'Cantine') : null)),
     h('tbody', {}, lignes)));
 
   const recap = h('div', { class: 'card stack' },
@@ -1192,7 +1199,7 @@ function blocStatuts(ctx) {
       h('p', { class: 'muted' }, 'Les statuts de base ne peuvent pas être modifiés.')),
     h('div', { class: 'stack', style: 'gap:8px' },
       h('h3', {}, 'Statuts propres à cet ESAT'),
-      h('p', { class: 'muted' }, 'Le moniteur voit « Présent » et « Absent ». Quand il choisit « Absent », il peut préciser le motif parmi tous les autres statuts : ceux de base et ceux que vous ajoutez ici.'),
+      h('p', { class: 'muted' }, 'Le moniteur voit « Présent » et « Absent ». À côté de « Présent », il peut préciser un motif de présence : les statuts cochés « Compte comme une présence » (ex. Formation, Stage). À côté de « Absent », il choisit le motif parmi les autres statuts : ceux de base et ceux que vous ajoutez ici.'),
       perso.length === 0 ? h('p', { class: 'muted' }, 'Aucun statut spécifique pour l’instant.') : null,
       h('ul', { class: 'list', style: 'gap:10px' }, perso.map((s) => h('li', { class: 'row' },
         h('span', { class: 'row', style: 'gap:10px;justify-content:flex-start' }, pastille(s), s.compte_presence === true ? h('span', { class: 'tag' }, 'compte comme présence') : null,
@@ -1207,7 +1214,7 @@ function blocStatuts(ctx) {
         h('div', { style: 'flex:1 1 120px' }, h('label', { class: 'lbl', for: 'stCode' }, 'Code (4 signes max.)'), code)),
       h('label', { class: 'row', style: 'justify-content:flex-start;gap:12px;align-items:flex-start' },
         h('input', { type: 'checkbox', id: 'stPres', class: 'coche', checked: !!st.stPres, onChange: (e) => { st.stPres = e.target.checked; } }),
-        h('span', {}, h('strong', {}, 'Compte comme une présence'), h('br'), h('span', { class: 'muted' }, 'Cochez si cette journée doit compter dans les taux de présence et dans le total « Présent » (ex. Formation, Stage). Sinon elle compte comme une absence.'))),
+        h('span', {}, h('strong', {}, 'Compte comme une présence'), h('br'), h('span', { class: 'muted' }, 'Cochez si cette journée doit compter dans les taux de présence et dans le total « Présent » (ex. Formation, Stage). Le moniteur la choisit alors à côté de « Présent ». Sinon elle compte comme une absence et se choisit à côté de « Absent ».'))),
       avecPrime ? h('div', { class: 'stack', style: 'gap:12px' },
         h('label', { class: 'row', style: 'justify-content:flex-start;gap:12px;align-items:flex-start' },
           h('input', { type: 'checkbox', id: 'stPrime', class: 'coche', checked: !!st.stPrime, onChange: (e) => { st.stPrime = e.target.checked; ctx.redraw(); } }),
@@ -4219,7 +4226,7 @@ async function vueAide() {
   const etapes = (liste) => h('ol', { class: 'etapes' }, liste.map((t) => h('li', {}, t)));
 
   const moniteur = [
-    q('Comment saisir la présence du jour ?', etapes(['Ouvrez « Saisie du jour ».', 'Pour chaque personne, cliquez sur « Présent » ou « Absent ». Si elle est absente, choisissez le motif dans la liste (congés payés, maladie…).', 'Quand tout le monde est renseigné, cliquez sur « Valider la journée ».']),
+    q('Comment saisir la présence du jour ?', etapes(['Ouvrez « Saisie du jour ».', 'Pour chaque personne, cliquez sur « Présent » ou « Absent ». Si elle est absente, choisissez le motif dans la liste (congés payés, maladie…). Si elle est présente pour une raison particulière (formation, stage…), choisissez-la dans la liste à côté de « Présent ».', 'Quand tout le monde est renseigné, cliquez sur « Valider la journée ».']),
       'Astuce : « Tout le monde est présent » remplit toute la liste d’un coup, puis vous corrigez les absents.'),
     q('Je me suis trompé, comment corriger ?', 'Si la journée n’est pas encore validée, cliquez simplement sur le bon statut. Si elle est validée, cliquez sur « Modifier la saisie », corrigez, puis validez à nouveau.',
       'Pour un jour passé, utilisez « Jour précédent » ou le calendrier (jusqu’à 3 mois en arrière).'),
@@ -4240,7 +4247,7 @@ async function vueAide() {
     q('À quoi sert le Journal ?', 'Il garde la trace de chaque saisie, modification, validation et clôture : qui, quand, avant/après. Il s’écrit automatiquement et personne ne peut l’effacer : utile en cas de question ou de contrôle.'),
     q('Créer un compte moniteur ou réinitialiser un mot de passe', etapes(['Ouvrez « Gérer l’ESAT », section « Comptes ».', 'Saisissez l’e-mail, choisissez le rôle (et l’atelier pour un moniteur).', 'Notez le mot de passe temporaire affiché et transmettez-le à la personne.']),
       'Le mot de passe que vous donnez est temporaire : à sa première connexion, la personne en choisit un nouveau que vous ne connaîtrez pas. En cas d’oubli, recréez un mot de passe temporaire dans « Gérer l’ESAT ».'),
-    q('Statuts et motifs d’absence', 'Dans « Statuts et motifs », ajoutez les statuts propres à votre ESAT (ex. Formation, Rendez-vous médical) avec une couleur et un code court.'),
+    q('Statuts et motifs d’absence', 'Dans « Statuts et motifs », ajoutez les statuts propres à votre ESAT (ex. Formation, Rendez-vous médical) avec une couleur et un code court. Cochez « Compte comme une présence » quand la personne est bien présente (ex. Formation) : le moniteur la trouvera à côté de « Présent ». Sinon le statut est un motif d’absence, à côté de « Absent ».'),
     q('Horaires des travailleurs (demi-journées, jours non travaillés)', 'Dans « Gérer l’ESAT », à l’ajout d’un travailleur ou avec « Modifier les horaires », choisissez pour chaque jour du lundi au vendredi : journée, matin, après-midi ou « Ne travaille pas ». Les jours non travaillés sont grisés dans le tableau de bord, les fiches et les exports, et ne comptent pas dans « Non saisi ». Les matins et après-midis sont repérés par M et A (ou « matin » / « après-midi »).'),
     q('Logo et couleur de l’ESAT', 'Dans « Paramètres », ajoutez le logo et choisissez une couleur : ils apparaissent dans l’en-tête, les fiches et les exports Excel.')
   ];
