@@ -88,7 +88,8 @@ const FONCTIONS = [
   { cle: 'journal', nom: 'Journal des modifications', desc: 'Historique de qui a saisi ou modifié quoi.', defaut: true },
   { cle: 'messages', nom: 'Messages de la direction sur l’accueil', desc: 'L’administrateur peut afficher un message sur l’accueil des moniteurs.', defaut: true },
   { cle: 'cantine', nom: 'Cantine (repas)', desc: 'Le moniteur précise si une personne présente mange à la cantine. Ajoute la colonne Repas au tableau de bord et des graphiques de repas (avec prévision du jour) au reporting.', defaut: false },
-  { cle: 'prime', nom: 'Primes liées aux statuts', desc: 'Un statut peut ouvrir droit à une prime (nom et montant par journée). Ajoute la colonne Prime au tableau de bord et un indicateur de primes au reporting.', defaut: false }
+  { cle: 'prime', nom: 'Primes liées aux statuts', desc: 'Un statut peut ouvrir droit à une prime (nom et montant par journée). Ajoute la colonne Prime au tableau de bord et un indicateur de primes au reporting.', defaut: false },
+  { cle: 'mitemps', nom: 'Mi-temps thérapeutique (horaires aménagés)', desc: 'La direction peut appliquer des horaires aménagés (matin, après-midi, jours travaillés) à un travailleur d’une date à une date, dans « Gérer l’ESAT ». Les saisies, le tableau de bord et les exports en tiennent compte.', defaut: false }
 ];
 // Colonnes lues dans « presences » : « cantine » seulement si la fonction est activée (la colonne doit alors exister en base)
 const colsPresences = (base) => base + (aFonction('cantine') ? ', cantine' : '');
@@ -101,6 +102,9 @@ function aFonction(cle) {
   const d = FONCTIONS.find((x) => x.cle === cle);
   return d ? d.defaut : false;
 }
+
+// Longueur maximale du code d'un statut (V29 : 7 signes au lieu de 4)
+const CODE_STATUT_MAX = 7;
 
 // Un statut « compte comme une présence » si c'est « Présent » (statut de base) ou si l'ESAT l'a coché.
 function estPresence(s) { return !!s && ((s.code === 'P' && !s.esat_id) || s.compte_presence === true); }
@@ -127,7 +131,7 @@ function pageAvec(contenu, large) {
 
 async function deconnexion() {
   await sb.auth.signOut();
-  S.user = null; S.profil = null; S.m = null; S.a = null; S.t = null; S.c = null; S.accueil = null; S.prefs = { prenom: '', rappels: [] }; S.mdpFait = false; S.supEd = undefined; S.supMsg = null; S.msg = null;
+  S.user = null; S.profil = null; S.m = null; S.a = null; S.t = null; S.c = null; S.accueil = null; S.prefs = { prenom: '', rappels: [] }; S.mdpFait = false; S.supEd = undefined; S.supMsg = null; S.msg = null; S.periodesH = {}; S.gh = null;
   vueConnexion();
 }
 
@@ -193,7 +197,7 @@ function onglets(actif) {
   const onglets = [['accueil', 'Accueil', () => chargerAccueil()]];
   if (role === 'moniteur') onglets.push(['saisie', 'Saisie du jour', () => chargerMoniteur()]);
   else if (role === 'super_admin') onglets.push(['editeur', 'Espace éditeur', () => chargerAdmin()]);
-  else onglets.push(['tableau', 'Tableau de bord', () => chargerAdminEsat()], ...(aFonction('reporting') ? [['reporting', 'Reporting', () => chargerReporting()]] : []), ...(aFonction('planning') ? [['planning', 'Planning', () => chargerPlanning()]] : []), ...(aFonction('journal') ? [['journal', 'Journal', () => chargerJournal()]] : []), ['gestion', 'Gérer l’ESAT', () => chargerGestion()], ['statuts', 'Statuts et motifs', () => chargerStatutsEsat()], ['parametres', 'Paramètres', () => chargerParametres()]);
+  else onglets.push(['tableau', 'Tableau de bord', () => chargerAdminEsat()], ['saisie', 'Saisie de présence', () => chargerMoniteur()], ...(aFonction('reporting') ? [['reporting', 'Reporting', () => chargerReporting()]] : []), ...(aFonction('planning') ? [['planning', 'Planning', () => chargerPlanning()]] : []), ...(aFonction('journal') ? [['journal', 'Journal', () => chargerJournal()]] : []), ['gestion', 'Gérer l’ESAT', () => chargerGestion()], ['statuts', 'Statuts et motifs', () => chargerStatutsEsat()], ['parametres', 'Paramètres', () => chargerParametres()]);
   return h('nav', { class: 'tabs', 'aria-label': 'Sections' }, onglets.map(([id, libelle, aller]) =>
     h('button', { type: 'button', class: 'tabbtn' + (actif === id ? ' on' : ''), 'aria-pressed': String(actif === id), onClick: aller }, libelle)));
 }
@@ -241,6 +245,7 @@ async function chargerAccueil() {
   const jour = aujourdhuiISO();
   const info = { role };
   try {
+    await chargerPeriodesH();
     if (role === 'moniteur' || role === 'admin_esat') info.messages = (await lireMessages()).liste;
     if (role === 'moniteur') {
       const sem = semaineCourante();
@@ -403,6 +408,7 @@ function blocRaccourcis(info) {
     h('div', { class: 'row', style: 'justify-content:flex-start;gap:10px' },
       info.aCloturer && aFonction('reporting') ? b('Clôturer ' + minuscule(libelleMois(info.aCloturer.annee, info.aCloturer.mois)), () => chargerReporting(info.aCloturer), true) : null,
       b('Fiches mensuelles du mois (PDF)', ouvrirFichesDuMois, !info.aCloturer),
+      b('Saisir ou corriger une présence', () => chargerMoniteur()),
       b('Ajouter un travailleur', ouvrirAjoutTravailleur),
       aFonction('planning') ? b('Prévoir une absence', () => chargerPlanning()) : null));
 }
@@ -726,23 +732,40 @@ async function demarrer() {
 // ---------------------------------------------------------------------
 const JOURS_ARRIERE_MAX = 92; // on peut corriger un jour passé, jusqu'à environ 3 mois en arrière
 
-async function chargerMoniteur(jourChoisi) {
+// V29 : l'administrateur de l'ESAT peut lui aussi saisir et corriger les présences (moniteur absent, erreur à corriger).
+// Il choisit l'atelier ; la base de données lui donne déjà les droits d'écriture sur tout son ESAT (sauf mois clôturé).
+const arriereMax = () => (S.profil && S.profil.role === 'admin_esat' ? 366 : JOURS_ARRIERE_MAX);
+const figee = (m) => !!(m.verrou || (m.valide && !m.parAdmin));   // l'administrateur peut corriger une journée déjà validée
+
+async function chargerMoniteur(jourChoisi, atelierChoisi) {
   const p = S.profil;
-  if (!p.atelier_id) {
+  const parAdmin = p.role === 'admin_esat';
+  let atelierId = p.atelier_id;
+  let ateliersEsat = [];
+  if (parAdmin) {
+    const ra = await sb.from('ateliers').select('id, nom').eq('esat_id', p.esat_id).order('nom');
+    if (ra.error) return vueMessage('Chargement impossible', ra.error.message);
+    ateliersEsat = ra.data || [];
+    const souhaite = atelierChoisi || (S.m && S.m.parAdmin && S.m.atelierId) || '';
+    atelierId = ateliersEsat.some((x) => x.id === souhaite) ? souhaite : (ateliersEsat[0] ? ateliersEsat[0].id : null);
+    if (!atelierId) return vueMessage('Aucun atelier', 'Créez d’abord un atelier et ses travailleurs dans « Gérer l’ESAT ».');
+  }
+  if (!atelierId) {
     return vueMessage('Aucun atelier attribué', 'Aucun atelier ne vous est encore attribué. Contactez la direction de votre ESAT.');
   }
+  await chargerPeriodesH();
   const aujourdhui = aujourdhuiISO();
-  const minimum = decalerJour(aujourdhui, -JOURS_ARRIERE_MAX);
+  const minimum = decalerJour(aujourdhui, -arriereMax());
   const jour = (typeof jourChoisi === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(jourChoisi) && jourChoisi <= aujourdhui && jourChoisi >= minimum)
     ? jourChoisi : aujourdhui;
   if (jourChoisi === undefined) S.abs = null;
   const [a, e, st, tr, pr, va, cl, ap, fe] = await Promise.all([
-    sb.from('ateliers').select('nom').eq('id', p.atelier_id).maybeSingle(),
+    sb.from('ateliers').select('nom').eq('id', atelierId).maybeSingle(),
     sb.from('esats').select('nom').eq('id', p.esat_id).maybeSingle(),
     sb.from('statuts').select('*').order('ordre').order('code'),
-    sb.from('travailleurs').select('*').eq('atelier_id', p.atelier_id).eq('actif', true).order('nom').order('prenom'),
+    sb.from('travailleurs').select('*').eq('atelier_id', atelierId).eq('actif', true).order('nom').order('prenom'),
     sb.from('presences').select(colsPresences('travailleur_id, statut_id')).eq('jour', jour),
-    sb.from('journees_validees').select('atelier_id').eq('atelier_id', p.atelier_id).eq('jour', jour).maybeSingle(),
+    sb.from('journees_validees').select('atelier_id').eq('atelier_id', atelierId).eq('jour', jour).maybeSingle(),
     sb.from('mois_clotures').select('mois').eq('mois', premierDuMois(+jour.slice(0, 4), +jour.slice(5, 7) - 1)).maybeSingle(),
     sb.from('absences_prevues').select('id, travailleur_id, statut_id, debut, fin, note').gte('fin', jour < aujourdhui ? jour : aujourdhui).order('debut'),
     sb.from('jours_fermes').select('motif').eq('jour', jour).maybeSingle()
@@ -750,13 +773,17 @@ async function chargerMoniteur(jourChoisi) {
   const ko = [a, e, st, tr, pr, va].find((r) => r.error);
   if (ko) return vueMessage('Chargement impossible', /cantine/i.test(ko.error.message || '') ? messageBase(ko.error) : ko.error.message);
 
-  const saisieJour = Object.fromEntries(pr.data.map((r) => [r.travailleur_id, r.statut_id]));
+  // Pour l'administrateur, la base renvoie tout l'ESAT : on ne garde que l'atelier affiché
+  const idsAtelier = new Set(tr.data.map((w) => w.id));
+  const presJour = parAdmin ? pr.data.filter((r) => idsAtelier.has(r.travailleur_id)) : pr.data;
+  const prevuesAtelier = ap.error ? [] : (parAdmin ? ap.data.filter((it) => idsAtelier.has(it.travailleur_id)) : ap.data);
+  const saisieJour = Object.fromEntries(presJour.map((r) => [r.travailleur_id, r.statut_id]));
   // Cantine : valeur déjà saisie ce jour-là + habitude de chacun (dernière valeur connue) pour pré-remplir
   const cantine = {}; const habitude = {};
   if (aFonction('cantine')) {
-    pr.data.forEach((r) => { if (typeof r.cantine === 'boolean') cantine[r.travailleur_id] = r.cantine; });
+    presJour.forEach((r) => { if (typeof r.cantine === 'boolean') cantine[r.travailleur_id] = r.cantine; });
     try {
-      const hist = await sb.from('presences').select('travailleur_id, jour, cantine').not('cantine', 'is', null)
+      const hist = await sb.from('presences').select('travailleur_id, jour, cantine').not('cantine', 'is', null).in('travailleur_id', tr.data.map((w) => w.id))
         .lt('jour', jour).gte('jour', decalerJour(jour, -35)).order('jour', { ascending: false }).limit(2000);
       if (!hist.error) (hist.data || []).forEach((r) => { if (!(r.travailleur_id in habitude)) habitude[r.travailleur_id] = r.cantine; });
     } catch (e) { /* sans habitude : la cantine sera à préciser */ }
@@ -765,18 +792,18 @@ async function chargerMoniteur(jourChoisi) {
   const gJour = dateDepuisISO(jour).getDay();
   const prevu = {};
   if (!ferie && gJour >= 1 && gJour <= 5 && !ap.error) {
-    ap.data.forEach((it) => {
+    prevuesAtelier.forEach((it) => {
       if (it.debut <= jour && jour <= it.fin && !saisieJour[it.travailleur_id] && tr.data.some((w) => w.id === it.travailleur_id && creneau(w, jour)) && st.data.some((s) => s.id === it.statut_id)) prevu[it.travailleur_id] = it.statut_id;
     });
   }
   S.m = {
-    prevu, prevues: ap.error ? [] : ap.data, ferie,
-    jour,
+    prevu, prevues: prevuesAtelier, ferie,
+    jour, atelierId, ateliers: ateliersEsat, parAdmin,
     atelier: a.data ? a.data.nom : '',
     esat: e.data ? e.data.nom : '',
     statuts: st.data,
     travailleurs: tr.data,
-    saisie: Object.fromEntries(pr.data.map((r) => [r.travailleur_id, r.statut_id])),
+    saisie: saisieJour,
     cantine, habitude,
     valide: !!va.data,
     verrou: !!(cl && !cl.error && cl.data),
@@ -797,7 +824,7 @@ function cantinePour(travailleurId, statutId) {
 
 async function choisirCantine(travailleurId, valeur) {
   const m = S.m;
-  if (m.valide || m.verrou) return;
+  if (figee(m)) return;
   const avant = m.cantine[travailleurId];
   m.cantine[travailleurId] = valeur;
   m.msg = '';
@@ -812,7 +839,7 @@ async function choisirCantine(travailleurId, valeur) {
 
 async function choisirStatut(travailleurId, statutId) {
   const m = S.m;
-  if (m.valide || m.verrou) return;
+  if (figee(m)) return;
   const avant = m.saisie[travailleurId];
   const cantAvant = m.cantine[travailleurId];
   const cant = cantinePour(travailleurId, statutId);
@@ -837,11 +864,11 @@ async function choisirStatut(travailleurId, statutId) {
 
 async function toutLeMondePresent() {
   const m = S.m;
-  if (m.valide || m.verrou) return;
+  if (figee(m)) return;
   const present = m.statuts.find((s) => s.code === 'P' && !s.esat_id);
   if (!present) return;
   // Les absences prévues sont appliquées à la place de « Présent » pour les personnes concernées
-  const lignes = m.travailleurs.filter((w) => creneau(w, m.jour)).map((w) => {
+  const lignes = m.travailleurs.filter((w) => creneau(w, m.jour) && !(m.parAdmin && m.saisie[w.id])).map((w) => {
     const statutId = m.prevu[w.id] || present.id;
     const cant = cantinePour(w.id, statutId);
     return { esat_id: S.profil.esat_id, travailleur_id: w.id, jour: m.jour, statut_id: statutId, saisi_par: S.user.id, ...(cant !== undefined ? { cantine: cant } : {}) };
@@ -865,7 +892,7 @@ async function toutLeMondePresent() {
 
 async function appliquerPrevues() {
   const m = S.m;
-  if (m.valide || m.verrou) return;
+  if (figee(m)) return;
   const ids = Object.keys(m.prevu);
   if (!ids.length) return;
   const lignes = ids.map((id) => {
@@ -892,7 +919,7 @@ async function appliquerPrevues() {
 async function validerJournee() {
   const m = S.m;
   const { error } = await sb.from('journees_validees').insert({
-    atelier_id: S.profil.atelier_id, jour: m.jour, esat_id: S.profil.esat_id, valide_par: S.user.id
+    atelier_id: m.atelierId, jour: m.jour, esat_id: S.profil.esat_id, valide_par: S.user.id
   });
   if (error) { m.msg = 'Validation impossible : ' + error.message; } else { m.valide = true; m.msg = ''; }
   vueMoniteur();
@@ -901,7 +928,7 @@ async function validerJournee() {
 async function rouvrirJournee() {
   const m = S.m;
   const { error } = await sb.from('journees_validees').delete()
-    .eq('atelier_id', S.profil.atelier_id).eq('jour', m.jour);
+    .eq('atelier_id', m.atelierId).eq('jour', m.jour);
   if (error) { m.msg = 'Modification impossible : ' + error.message; } else { m.valide = false; m.msg = ''; }
   vueMoniteur();
 }
@@ -917,8 +944,8 @@ function vueMoniteur() {
   const reste = total - faits;
   const aujourdhui = aujourdhuiISO();
   const estAujourdhui = m.jour === aujourdhui;
-  const minimum = decalerJour(aujourdhui, -JOURS_ARRIERE_MAX);
-  const fige = m.valide || m.verrou;
+  const minimum = decalerJour(aujourdhui, -arriereMax());
+  const fige = figee(m);
   const avecCantine = aFonction('cantine');
   const nbPrevu = Object.keys(m.prevu).length;
 
@@ -933,10 +960,22 @@ function vueMoniteur() {
     h('button', { type: 'button', class: 'secondary', disabled: estAujourdhui, onClick: () => chargerMoniteur(decalerJour(m.jour, 1)) }, 'Jour suivant ›'),
     estAujourdhui ? null : h('button', { type: 'button', class: 'primary', onClick: () => chargerMoniteur() }, 'Revenir à aujourd’hui'));
 
+  const choixAtelier = m.parAdmin
+    ? h('div', { style: 'max-width:340px' }, h('label', { class: 'lbl', for: 'atelierSaisie' }, 'Atelier'),
+        (() => {
+          const sel = h('select', { id: 'atelierSaisie', class: 'in', onChange: (e) => chargerMoniteur(m.jour, e.target.value) },
+            m.ateliers.map((a) => h('option', { value: a.id }, a.nom)));
+          sel.value = m.atelierId;
+          return sel;
+        })())
+    : null;
+
   const titre = h('div', { class: 'stack', style: 'gap:14px' },
     navPrincipale('saisie'),
     h('p', { class: 'muted' }, m.esat),
-    h('h1', { style: 'margin-top:4px' }, 'Atelier ', h('em', {}, m.atelier)),
+    h('h1', { style: 'margin-top:4px' }, m.parAdmin ? 'Saisie de présence · ' : 'Atelier ', h('em', {}, m.atelier)),
+    m.parAdmin ? h('p', { class: 'muted' }, 'Vous saisissez ou corrigez à la place du moniteur. Vos modifications sont enregistrées à votre nom' + (aFonction('journal') ? ' dans le journal.' : '.')) : null,
+    choixAtelier,
     h('p', { style: 'margin-top:8px;font-size:20px;font-weight:500' }, dateLongue(m.jour),
       estAujourdhui ? null : h('span', { class: 'tag', style: 'margin-left:12px;vertical-align:middle' }, 'Jour passé')),
     choixJour
@@ -1033,7 +1072,13 @@ function vueMoniteur() {
 
   const bas = m.verrou
     ? h('div', { class: 'banner', role: 'status' },
-        h('span', {}, '🔒 Ce mois est clôturé par la direction : les présences ne peuvent plus être modifiées. Si une correction est nécessaire, contactez-la.'))
+        h('span', {}, m.parAdmin
+          ? '🔒 Ce mois est clôturé : les présences ne peuvent plus être modifiées. Pour corriger, rouvrez d’abord le mois dans « Reporting » (rubrique clôture), puis clôturez-le à nouveau.'
+          : '🔒 Ce mois est clôturé par la direction : les présences ne peuvent plus être modifiées. Si une correction est nécessaire, contactez-la.'))
+    : m.valide && m.parAdmin
+    ? h('div', { class: 'banner', role: 'status' },
+        h('span', {}, 'Journée validée. Vous pouvez encore corriger les présences ci-dessus : les modifications sont prises en compte tout de suite. Si le moniteur doit reprendre la saisie, rouvrez la journée.'),
+        h('button', { type: 'button', class: 'secondary', onClick: rouvrirJournee }, 'Rouvrir la journée'))
     : m.valide
     ? h('div', { class: 'banner', role: 'status' },
         h('span', {}, 'Journée validée. L’administration peut maintenant la consulter pour la paie.'),
@@ -1060,7 +1105,7 @@ function vueMoniteur() {
     recap,
     bas,
     blocAbsencesPrevues(ctxAbsences({
-      workers: m.travailleurs.map((w) => ({ ...w, actif: true, atelier_id: S.profil.atelier_id })), ateliers: [{ id: S.profil.atelier_id, nom: m.atelier }],
+      workers: m.travailleurs.map((w) => ({ ...w, actif: true, atelier_id: m.atelierId })), ateliers: [{ id: m.atelierId, nom: m.atelier }],
       statuts: m.statuts, items: m.prevues, parAtelier: false,
       redessiner: () => vueMoniteur(), recharger: () => chargerMoniteur(m.jour)
     }))
@@ -1116,6 +1161,7 @@ async function enregistrerStatut(ctx, nomInput, codeInput) {
   const nom = nomInput.value.trim().slice(0, 40);
   const code = codeInput.value.trim().toUpperCase();
   if (!nom || !code) return echec('Renseignez le nom et le code du statut.');
+  if (code.length > CODE_STATUT_MAX) return echec('Le code est limité à ' + CODE_STATUT_MAX + ' signes (ex. FORM, STAGE).');
   if (!/^#[0-9a-fA-F]{6}$/.test(st.couleur) || contrasteBlanc(st.couleur) < 4.5) return echec('Choisissez une couleur plus foncée : le texte blanc doit rester lisible.');
   const edition = st.edition || null;
   const existe = st.statuts.some((s) => (s.esat_id === null || s.esat_id === esatId) && s.id !== edition && s.code.toUpperCase() === code);
@@ -1143,6 +1189,7 @@ async function enregistrerStatut(ctx, nomInput, codeInput) {
     ? await sb.from('statuts').update(champs).eq('id', edition).eq('esat_id', esatId)
     : await sb.from('statuts').insert({ esat_id: esatId, ordre: 100, ...champs });
   if (error && /prime.*(schema cache|does not exist)|(could not find|does not exist).*prime/i.test(error.message || '')) return echec('La base de données n’est pas encore à jour : lancez d’abord le fichier atelio-v28.sql dans Supabase (SQL Editor).');
+  if (error && code.length > 4 && /check constraint|violates/i.test(error.message || '') && /code/i.test(error.message || '')) return echec('La base de données n’accepte pas encore les codes de plus de 4 signes : lancez d’abord le fichier atelio-v29.sql dans Supabase (SQL Editor).');
   if (error && /compte_presence/.test(error.message || '')) return echec('La base de données n’est pas encore à jour : lancez d’abord le fichier atelio-v25.sql dans Supabase (SQL Editor).');
   if (error) return echec((edition ? 'Modification' : 'Ajout') + ' impossible : ' + error.message);
   await ctx.reload();
@@ -1173,7 +1220,7 @@ function blocStatuts(ctx) {
   const perso = st.statuts.filter((s) => s.esat_id === esatId);
   const edition = st.edition ? perso.find((s) => s.id === st.edition) : null;
   const nom = h('input', { id: 'stNom', class: 'in', type: 'text', maxlength: '40', value: st.stNom || '' });
-  const code = h('input', { id: 'stCode', class: 'in', type: 'text', maxlength: '4', value: st.stCode || '' });
+  const code = h('input', { id: 'stCode', class: 'in', type: 'text', maxlength: String(CODE_STATUT_MAX), value: st.stCode || '' });
   nom.addEventListener('input', () => { st.stNom = nom.value; });
   code.addEventListener('input', () => { code.value = code.value.toUpperCase(); st.stCode = code.value; });
   const faible = contrasteBlanc(st.couleur) < 4.5;
@@ -1211,7 +1258,7 @@ function blocStatuts(ctx) {
       h('h3', {}, edition ? 'Modifier le statut « ' + edition.nom + ' »' : 'Ajouter un statut pour cet ESAT'),
       h('div', { class: 'fields' },
         h('div', { style: 'flex:2 1 220px' }, h('label', { class: 'lbl', for: 'stNom' }, 'Nom du statut (ex. Formation)'), nom),
-        h('div', { style: 'flex:1 1 120px' }, h('label', { class: 'lbl', for: 'stCode' }, 'Code (4 signes max.)'), code)),
+        h('div', { style: 'flex:1 1 120px' }, h('label', { class: 'lbl', for: 'stCode' }, 'Code (' + CODE_STATUT_MAX + ' signes max.)'), code)),
       h('label', { class: 'row', style: 'justify-content:flex-start;gap:12px;align-items:flex-start' },
         h('input', { type: 'checkbox', id: 'stPres', class: 'coche', checked: !!st.stPres, onChange: (e) => { st.stPres = e.target.checked; } }),
         h('span', {}, h('strong', {}, 'Compte comme une présence'), h('br'), h('span', { class: 'muted' }, 'Cochez si cette journée doit compter dans les taux de présence et dans le total « Présent » (ex. Formation, Stage). Le moniteur la choisit alors à côté de « Présent ». Sinon elle compte comme une absence et se choisit à côté de « Absent ».'))),
@@ -1381,6 +1428,7 @@ async function toutLire(creer) {
 
 async function chargerAdminEsat(choix) {
   const p = S.profil;
+  await chargerPeriodesH();
   const ancien = S.d || {};
   const now = new Date();
   const annee = choix && choix.annee != null ? choix.annee : (ancien.annee != null ? ancien.annee : now.getFullYear());
@@ -1474,10 +1522,12 @@ async function construireClasseur(o) {
   const DERN_JOUR = PREM_JOUR + n - 1;
   const PREM_TOT = DERN_JOUR + 1;
   const primes = o.primes && o.primes.length ? o.primes : null;   // statuts qui ouvrent droit à une prime
-  const nbTot = o.colsTot.length + 1 + (primes ? 1 : 0);        // + « Non saisi » (+ « Prime »)
+  const avecRepas = !!o.avecRepas;                              // colonne « Repas » (cantine), comme dans le tableau de bord
+  const nbTot = o.colsTot.length + 1 + (avecRepas ? 1 : 0) + (primes ? 1 : 0);   // + « Non saisi » (+ « Repas ») (+ « Prime »)
   const DERN = PREM_TOT + nbTot - 1;
   const COL_MANQUE = PREM_TOT + o.colsTot.length;               // colonne « Non saisi »
-  const COL_PRIME = primes ? COL_MANQUE + 1 : 0;                // colonne « Prime (€) » (dernière)
+  const COL_REPAS = avecRepas ? COL_MANQUE + 1 : 0;             // colonne « Repas »
+  const COL_PRIME = primes ? COL_MANQUE + 1 + (avecRepas ? 1 : 0) : 0;   // colonne « Prime » (dernière)
   const FMT_EUROS = '#,##0.00 "€"';
   const L = lettreColonne;
   const fin = { style: 'thin', color: { argb: 'FFD9D9DE' } };
@@ -1521,12 +1571,16 @@ async function construireClasseur(o) {
     cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
     cell.border = bordure;
   };
-  ['Atelier', 'Nom', 'Prénom'].forEach((t, i) => {
-    ws.mergeCells(4, i + 1, 5, i + 1);
-    entete(ws.getCell(4, i + 1), t);
-    ws.getCell(4, i + 1).alignment = { horizontal: 'left', vertical: 'middle' };
-    ws.getCell(5, i + 1).border = bordure;
-  });
+  // En-tête sur deux lignes SANS fusion de cellules : Excel refuse de trier (A à Z) quand la zone contient des cellules fusionnées.
+  // Le titre de la colonne est sur la ligne 5, celle des filtres ; la ligne 4 est colorée de la même façon, sans trait entre les deux.
+  const enteteDouble = (col, texte, fond, gauche) => {
+    entete(ws.getCell(4, col), '', fond);
+    entete(ws.getCell(5, col), texte, fond);
+    ws.getCell(4, col).border = { top: fin, left: fin, right: fin };
+    ws.getCell(5, col).border = { left: fin, right: fin, bottom: fin };
+    if (gauche) ws.getCell(5, col).alignment = { horizontal: 'left', vertical: 'middle' };
+  };
+  ['Atelier', 'Nom', 'Prénom'].forEach((t, i) => enteteDouble(i + 1, t, undefined, true));
   o.info.forEach((x, i) => {
     const c = PREM_JOUR + i;
     const fond = x.we ? GRIS : MARQUE;
@@ -1535,22 +1589,17 @@ async function construireClasseur(o) {
     ws.getCell(5, c).numFmt = 'dd/mm';
   });
   const libellesTot = o.colsTot.map((c) => c.label).concat(['Non saisi']);
-  libellesTot.forEach((t, i) => {
-    ws.mergeCells(4, PREM_TOT + i, 5, PREM_TOT + i);
-    entete(ws.getCell(4, PREM_TOT + i), t, i === 0 ? 'FF2F7B3A' : MARQUE);
-    ws.getCell(5, PREM_TOT + i).border = bordure;
-  });
-  if (primes) {
-    ws.mergeCells(4, COL_PRIME, 5, COL_PRIME);
-    entete(ws.getCell(4, COL_PRIME), 'Prime (€)', MARQUE);
-    ws.getCell(5, COL_PRIME).border = bordure;
-  }
+  libellesTot.forEach((t, i) => enteteDouble(PREM_TOT + i, t, i === 0 ? 'FF2F7B3A' : MARQUE));
+  if (avecRepas) enteteDouble(COL_REPAS, 'Repas', MARQUE);
+  if (primes) enteteDouble(COL_PRIME, 'Prime', MARQUE);
 
   // Largeurs
   ws.getColumn(1).width = 18; ws.getColumn(2).width = 18; ws.getColumn(3).width = 16;
   for (let c = PREM_JOUR; c <= DERN_JOUR; c++) ws.getColumn(c).width = 11;
-  for (let c = PREM_TOT; c <= DERN; c++) ws.getColumn(c).width = 13;
-  ws.getRow(5).height = 20;
+  const titresTot = libellesTot.concat(avecRepas ? ['Repas'] : [], primes ? ['Prime'] : []);
+  titresTot.forEach((t, i) => { ws.getColumn(PREM_TOT + i).width = Math.min(20, Math.max(14, Math.ceil(t.length / 2) + 7)); });
+  ws.getRow(4).height = 16;
+  ws.getRow(5).height = 36;   // deux lignes de titre lisibles (ex. « Journée non travaillée »)
 
   // Colonnes de totaux : formules qui comptent les statuts de la ligne (restent justes si on corrige à la main)
   const parId = Object.fromEntries(o.statuts.map((s) => [s.id, s]));
@@ -1602,6 +1651,7 @@ async function construireClasseur(o) {
     });
     ws.getCell(r, COL_MANQUE).value = l.manque;
     styleTot(ws.getCell(r, COL_MANQUE));
+    if (avecRepas) { ws.getCell(r, COL_REPAS).value = l.repas || 0; styleTot(ws.getCell(r, COL_REPAS)); }
     if (primes) {
       const plage = L(PREM_JOUR) + r + ':' + L(DERN_JOUR) + r;
       const cp = ws.getCell(r, COL_PRIME);
@@ -1615,8 +1665,10 @@ async function construireClasseur(o) {
   });
   const dernLigne = r - 1;
 
-  // Ligne de total
+  // Ligne de total : séparée des personnes par une ligne vide, pour qu'un tri A à Z ne la déplace jamais
   if (o.lignes.length) {
+    ws.getRow(r).height = 8;
+    r++;
     ws.mergeCells(r, 1, r, 3);
     ws.getCell(r, 1).value = o.libelleTotal;
     const totCpt = {}; let totManque = 0;
@@ -1634,6 +1686,7 @@ async function construireClasseur(o) {
       c.value = { formula: 'SUM(' + L(PREM_TOT + i) + '6:' + L(PREM_TOT + i) + dernLigne + ')', result: o.somme(col, totCpt) };
     });
     ws.getCell(r, COL_MANQUE).value = { formula: 'SUM(' + L(COL_MANQUE) + '6:' + L(COL_MANQUE) + dernLigne + ')', result: totManque };
+    if (avecRepas) ws.getCell(r, COL_REPAS).value = { formula: 'SUM(' + L(COL_REPAS) + '6:' + L(COL_REPAS) + dernLigne + ')', result: o.lignes.reduce((t, l) => t + (l.repas || 0), 0) };
     if (primes) {
       ws.getCell(r, COL_PRIME).value = { formula: 'SUM(' + L(COL_PRIME) + '6:' + L(COL_PRIME) + dernLigne + ')', result: arrondi2(o.lignes.reduce((t, l) => t + (l.prime || 0), 0)) };
       ws.getCell(r, COL_PRIME).numFmt = FMT_EUROS;
@@ -1646,19 +1699,20 @@ async function construireClasseur(o) {
       if (c >= PREM_TOT) cell.alignment = { horizontal: 'center', vertical: 'middle' };
     }
     ws.getRow(r).height = 26;
-    ws.autoFilter = { from: { row: 5, column: 1 }, to: { row: 5, column: DERN } };
+    ws.autoFilter = { from: { row: 5, column: 1 }, to: { row: dernLigne, column: DERN } };   // filtre et tri : seulement les personnes
   }
 
   // Feuille « Synthèse par atelier » (vue de tous les ateliers)
   if (o.synthese && o.synthese.length) {
     const sy = wb.addWorksheet('Synthèse par atelier', { views: [{ state: 'frozen', ySplit: 3 }], pageSetup: { orientation: 'landscape', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 } });
-    const nbColsSy = 2 + libellesTot.length + (primes ? 1 : 0);   // + « Prime (€) » à la fin
-    const COL_PRIME_SY = 3 + libellesTot.length;
+    const nbColsSy = 2 + libellesTot.length + (avecRepas ? 1 : 0) + (primes ? 1 : 0);   // + « Repas » + « Prime » à la fin
+    const COL_REPAS_SY = 3 + libellesTot.length;
+    const COL_PRIME_SY = 3 + libellesTot.length + (avecRepas ? 1 : 0);
     sy.mergeCells(1, 1, 1, nbColsSy);
     sy.getCell(1, 1).value = o.esat + ' · Synthèse par atelier · ' + mois;
     sy.getCell(1, 1).font = { size: 16, bold: true };
     sy.getRow(1).height = 26;
-    const ent = ['Atelier', 'Effectif'].concat(libellesTot, primes ? ['Prime (€)'] : []);
+    const ent = ['Atelier', 'Effectif'].concat(libellesTot, avecRepas ? ['Repas'] : [], primes ? ['Prime'] : []);
     ent.forEach((t, i) => { entete(sy.getCell(3, i + 1), t, i >= 2 && i === 2 ? 'FF2F7B3A' : MARQUE); });
     sy.getColumn(1).width = 26; sy.getColumn(2).width = 12;
     for (let i = 0; i < nbColsSy - 2; i++) sy.getColumn(3 + i).width = 15;
@@ -1669,20 +1723,25 @@ async function construireClasseur(o) {
       sy.getCell(rr, 2).value = a.effectif;
       o.colsTot.forEach((col, i) => { sy.getCell(rr, 3 + i).value = o.somme(col, a.cpt); });
       sy.getCell(rr, 3 + o.colsTot.length).value = a.manque;
+      if (avecRepas) sy.getCell(rr, COL_REPAS_SY).value = a.repas || 0;
       if (primes) { sy.getCell(rr, COL_PRIME_SY).value = a.prime || 0; sy.getCell(rr, COL_PRIME_SY).numFmt = FMT_EUROS; }
       for (let c = 1; c <= nbColsSy; c++) { sy.getCell(rr, c).border = bordure; if (c > 1) sy.getCell(rr, c).alignment = { horizontal: 'center' }; }
       totSy.eff += a.effectif; totSy.manque += a.manque; totSy.prime += a.prime || 0;
       Object.keys(a.cpt).forEach((q) => { totSy.cpt[q] = (totSy.cpt[q] || 0) + a.cpt[q]; });
     });
-    const rt = 4 + o.synthese.length;
+    const finSy = 3 + o.synthese.length;      // dernière ligne d'atelier
+    const rt = finSy + 2;                      // total : une ligne vide plus bas, hors de la zone triable
+    sy.getRow(finSy + 1).height = 8;
+    sy.autoFilter = { from: { row: 3, column: 1 }, to: { row: finSy, column: nbColsSy } };
     sy.getCell(rt, 1).value = 'Total ESAT';
-    sy.getCell(rt, 2).value = { formula: 'SUM(B4:B' + (rt - 1) + ')', result: totSy.eff };
+    sy.getCell(rt, 2).value = { formula: 'SUM(B4:B' + finSy + ')', result: totSy.eff };
     for (let i = 0; i < libellesTot.length; i++) {
       const res = i < o.colsTot.length ? o.somme(o.colsTot[i], totSy.cpt) : totSy.manque;
-      sy.getCell(rt, 3 + i).value = { formula: 'SUM(' + L(3 + i) + '4:' + L(3 + i) + (rt - 1) + ')', result: res };
+      sy.getCell(rt, 3 + i).value = { formula: 'SUM(' + L(3 + i) + '4:' + L(3 + i) + finSy + ')', result: res };
     }
+    if (avecRepas) sy.getCell(rt, COL_REPAS_SY).value = { formula: 'SUM(' + L(COL_REPAS_SY) + '4:' + L(COL_REPAS_SY) + finSy + ')', result: o.synthese.reduce((t, a) => t + (a.repas || 0), 0) };
     if (primes) {
-      sy.getCell(rt, COL_PRIME_SY).value = { formula: 'SUM(' + L(COL_PRIME_SY) + '4:' + L(COL_PRIME_SY) + (rt - 1) + ')', result: arrondi2(totSy.prime) };
+      sy.getCell(rt, COL_PRIME_SY).value = { formula: 'SUM(' + L(COL_PRIME_SY) + '4:' + L(COL_PRIME_SY) + finSy + ')', result: arrondi2(totSy.prime) };
       sy.getCell(rt, COL_PRIME_SY).numFmt = FMT_EUROS;
     }
     for (let c = 1; c <= nbColsSy; c++) {
@@ -1715,7 +1774,8 @@ async function construireClasseur(o) {
     '« Non précisé » : absence sans motif détaillé.',
     'Les totaux par ligne se recalculent si vous corrigez une case à la main (la colonne « Non saisi » est fixe).'
   ];
-  if (primes) notes.push('« Prime (€) » : chaque journée avec un statut qui ouvre droit à une prime ajoute son montant (' + primes.map((s) => (s.prime_nom || 'Prime') + ' pour « ' + s.nom + ' » : ' + euros(s.prime_montant) + ' par journée').join(' ; ') + ').');
+  if (avecRepas) notes.push('« Repas » : repas pris à la cantine dans le mois (valeur fixe, relevée dans Atelio).');
+  if (primes) notes.push('« Prime » : chaque journée avec un statut qui ouvre droit à une prime ajoute son montant (' + primes.map((s) => (s.prime_nom || 'Prime') + ' pour « ' + s.nom + ' » : ' + euros(s.prime_montant) + ' par journée').join(' ; ') + ').');
   notes.forEach((t, k) => { lg.getCell(5 + o.statuts.length + k, 1).value = t; lg.getCell(5 + o.statuts.length + k, 1).font = { color: { argb: GRIS } }; });
   return wb;
 }
@@ -1829,7 +1889,8 @@ function vueAdminEsat() {
       d, esat: d.esat, annee: d.annee, mois: d.mois, info, colsTot, somme, statuts: d.statuts, jusqua, idPresent: idsP,
       vue: 'Atelier : ' + atelier.nom, libelleTotal: 'Total atelier',
       nomFichier: nomFichier(atelier.nom.normalize('NFD').replace(/[^\w]+/g, '-').toLowerCase()),
-      lignes: lignes.map((l) => ({ atelier: atelier.nom, nom: l.w.nom, prenom: l.w.prenom, cells: l.cells, cpt: l.cpt, manque: l.manque, prime: l.prime })),
+      lignes: lignes.map((l) => ({ atelier: atelier.nom, nom: l.w.nom, prenom: l.w.prenom, cells: l.cells, cpt: l.cpt, manque: l.manque, repas: l.repas, prime: l.prime })),
+      avecRepas,
       primes: avecPrime ? statutsPrime(d.statuts) : null,
       synthese: null
     });
@@ -1912,9 +1973,10 @@ function vueAdminEsat() {
       d, esat: d.esat, annee: d.annee, mois: d.mois, info, colsTot, somme, statuts: d.statuts, jusqua, idPresent: idsP,
       vue: 'Tous les ateliers', libelleTotal: 'Total ESAT',
       nomFichier: nomFichier('tous-les-ateliers'),
-      lignes: parAtelier.flatMap((l) => l.membres.map((m) => ({ atelier: l.a.nom, nom: m.w.nom, prenom: m.w.prenom, cells: m.cells, cpt: m.cpt, manque: m.manque, prime: m.prime }))),
+      lignes: parAtelier.flatMap((l) => l.membres.map((m) => ({ atelier: l.a.nom, nom: m.w.nom, prenom: m.w.prenom, cells: m.cells, cpt: m.cpt, manque: m.manque, repas: m.repas, prime: m.prime }))),
+      avecRepas,
       primes: avecPrime ? statutsPrime(d.statuts) : null,
-      synthese: parAtelier.map((l) => ({ atelier: l.a.nom, effectif: l.total, cpt: l.cpt, manque: l.manque, prime: l.prime }))
+      synthese: parAtelier.map((l) => ({ atelier: l.a.nom, effectif: l.total, cpt: l.cpt, manque: l.manque, repas: l.repas, prime: l.prime }))
     });
   }
 
@@ -2188,6 +2250,7 @@ async function chargerGestion(garder, esatId) {
     sb.from('profils').select('id, email, role, atelier_id, actif').eq('esat_id', eid).order('email')
   ]);
   const tr = await toutLire(() => sb.from('travailleurs').select('*').eq('esat_id', eid).order('nom').order('id'));
+  await chargerPeriodesH(eid);
   const ko = [e, at, pf, tr].find((r) => r.error);
   if (ko) return vueMessage('Chargement impossible', ko.error.message);
   if (S.profil.role === 'admin_esat') S.msg = { ...(await lireMessages()), brouillon: (S.msg && S.msg.brouillon) || '', duree: S.msg && S.msg.duree, ok: S.msg && S.msg.ok, err: S.msg && S.msg.err };
@@ -2498,6 +2561,88 @@ function vueChangerMdp(options) {
   render(h('main', { class: 'center' }, form));
 }
 
+// ----- V29 : mi-temps thérapeutique (périodes d'horaires aménagés) dans « Gérer l'ESAT »
+const MT_DEFAUT = 'MMMMM';   // proposition de départ : tous les matins
+
+function ouvrirMiTemps(w) {
+  const gh = GH();
+  gh.ed = null;
+  gh.mt = { id: w.id, debut: '', fin: '', val: MT_DEFAUT };
+  vueGestion();
+  const el = document.getElementById('mtPanneau');
+  if (el) el.scrollIntoView({ block: 'center' });
+}
+
+function fermerMiTemps() { GH().mt = null; vueGestion(); }
+
+function enregistrerMiTemps(w) {
+  const g = S.g; const mt = GH().mt;
+  if (!mt) return null;
+  if (S.periodesHErreur) return refuser('La base de données n’est pas encore à jour : lancez d’abord le fichier atelio-v29.sql dans Supabase (SQL Editor).');
+  const ISO = /^\d{4}-\d{2}-\d{2}$/;
+  if (!ISO.test(mt.debut) || !ISO.test(mt.fin)) return refuser('Choisissez la date de début et la date de fin du mi-temps.');
+  if (mt.fin < mt.debut) return refuser('La date de fin doit être le même jour ou après la date de début.');
+  if (mt.val === horairesDe(w)) return refuser('Ces horaires sont les mêmes que les horaires habituels de ' + w.prenom + ' : choisissez ceux du mi-temps (par exemple « Tous les matins »).');
+  const autre = (S.periodesH[w.id] || []).find((p) => !(mt.fin < p.debut || mt.debut > p.fin));
+  if (autre) return refuser('Cette période en chevauche une autre (du ' + dateJMA(autre.debut) + ' au ' + dateJMA(autre.fin) + ') : supprimez-la ou changez les dates.');
+  const ligne = { esat_id: g.esatId, travailleur_id: w.id, debut: mt.debut, fin: mt.fin, horaires: mt.val, cree_par: S.user.id };
+  const texte = 'Mi-temps enregistré pour ' + w.prenom + ' ' + w.nom + ' : du ' + dateJMA(mt.debut) + ' au ' + dateJMA(mt.fin) + '.';
+  mt.debut = ''; mt.fin = ''; mt.val = MT_DEFAUT;
+  return gestion(() => sb.from('horaires_periodes').insert(ligne), texte).then(() => { const el = document.getElementById('mtPanneau'); if (el) el.scrollIntoView({ block: 'center' }); });
+}
+
+function supprimerMiTemps(w, periode) {
+  return gestion(() => sb.from('horaires_periodes').delete().eq('id', periode.id),
+    'Mi-temps du ' + dateJMA(periode.debut) + ' au ' + dateJMA(periode.fin) + ' supprimé pour ' + w.prenom + ' ' + w.nom + '.')
+    .then(() => { const el = document.getElementById('mtPanneau'); if (el) el.scrollIntoView({ block: 'center' }); });
+}
+
+// Petit résumé sous « Modifier les horaires » : période en cours ou à venir
+function resumeMiTemps(w) {
+  if (!aFonction('mitemps')) return null;
+  const ps = (S.periodesH[w.id] || []).filter((p) => etatPeriode(p) !== 'passee').sort((a, b) => (a.debut < b.debut ? -1 : 1));
+  const p = ps[0];
+  return h('div', { class: 'stack', style: 'gap:6px;align-items:flex-start' },
+    p ? h('span', { class: 'tag', title: resumeHoraires(p.horaires) },
+      etatPeriode(p) === 'cours' ? 'Mi-temps en cours jusqu’au ' + dateJMA(p.fin) : 'Mi-temps du ' + dateJMA(p.debut) + ' au ' + dateJMA(p.fin)) : null,
+    h('button', { type: 'button', class: 'linkbtn', 'aria-label': 'Mi-temps thérapeutique de ' + w.prenom + ' ' + w.nom, onClick: () => ouvrirMiTemps(w) }, 'Mi-temps thérapeutique'));
+}
+
+function panneauMiTemps(w) {
+  const g = S.g; const mt = GH().mt;
+  const periodes = (S.periodesH[w.id] || []).slice().sort((a, b) => (a.debut < b.debut ? -1 : 1));
+  const debut = h('input', { id: 'mtDebut', class: 'in', type: 'date', value: mt.debut, style: 'min-width:190px' });
+  const fin = h('input', { id: 'mtFin', class: 'in', type: 'date', value: mt.fin, style: 'min-width:190px' });
+  [[debut, 'debut'], [fin, 'fin']].forEach(([el, cle]) => ['input', 'change'].forEach((ev) => el.addEventListener(ev, () => { mt[cle] = el.value; })));
+  const libEtat = { passee: 'Terminé', cours: 'En cours', avenir: 'À venir' };
+  const liste = periodes.length
+    ? h('ul', { class: 'list', style: 'gap:10px' }, periodes.map((p) => h('li', { class: 'row', style: 'justify-content:flex-start;gap:12px' },
+        h('strong', {}, 'Du ' + dateJMA(p.debut) + ' au ' + dateJMA(p.fin)),
+        h('span', { class: 'tag' }, libEtat[etatPeriode(p)]),
+        h('span', {}, resumeHoraires(p.horaires)),
+        h('button', { type: 'button', class: 'rm', style: 'min-height:44px', 'aria-label': 'Supprimer le mi-temps du ' + dateJMA(p.debut) + ' au ' + dateJMA(p.fin), onClick: () => supprimerMiTemps(w, p) }, 'Supprimer'))))
+    : h('p', { class: 'muted' }, 'Aucun mi-temps enregistré pour ' + w.prenom + '.');
+  return h('tr', { class: 'mt-edit' }, h('td', { colspan: '6' },
+    h('div', { id: 'mtPanneau', class: 'card stack', role: 'group', 'aria-labelledby': 'mt-titre', style: 'background:#fff;box-shadow:inset 0 0 0 1px var(--encre)' },
+      h('h3', { id: 'mt-titre' }, 'Mi-temps thérapeutique de ' + w.prenom + ' ' + w.nom),
+      h('p', { class: 'muted' }, 'Pendant la période choisie, les horaires ci-dessous remplacent les horaires habituels. Horaires habituels de ' + w.prenom + ' : ' + resumeHoraires(horairesDe(w)) + '. Avant et après la période, ils s’appliquent de nouveau.'),
+      S.periodesHErreur ? h('p', { class: 'err', role: 'alert' }, 'La base de données n’est pas encore à jour : lancez d’abord le fichier atelio-v29.sql dans Supabase (SQL Editor).') : null,
+      liste,
+      h('div', { class: 'stack', style: 'border-top:1px solid #d3d3d8;padding-top:14px' },
+        h('h4', {}, 'Ajouter un mi-temps'),
+        h('div', { class: 'fields' },
+          h('div', { style: 'flex:1 1 200px' }, h('label', { class: 'lbl', for: 'mtDebut' }, 'Du (premier jour)'), debut),
+          h('div', { style: 'flex:1 1 200px' }, h('label', { class: 'lbl', for: 'mtFin' }, 'Au (dernier jour)'), fin)),
+        h('div', { class: 'stack', style: 'gap:8px' },
+          h('span', { class: 'lbl' }, 'Horaires pendant cette période'),
+          editeurHoraires(mt.val, (v, rafraichir) => { mt.val = v; if (rafraichir) vueGestion(); }, 'mt')),
+        g.err ? h('p', { class: 'err' }, g.err) : null,
+        g.msg ? h('p', { class: 'ok' }, g.msg) : null,
+        h('div', { class: 'row', style: 'justify-content:flex-start' },
+          h('button', { type: 'button', class: 'primary', style: 'min-height:44px', onClick: () => enregistrerMiTemps(w) }, 'Enregistrer ce mi-temps'),
+          h('button', { type: 'button', class: 'secondary', style: 'min-height:44px', onClick: fermerMiTemps }, 'Fermer'))))));
+}
+
 // Conserve ce qui est déjà tapé dans le formulaire d'ajout quand on clique sur un modèle d'horaires
 function garderSaisieAjout() {
   const v = (id) => { const e = document.getElementById(id); return e ? e.value : ''; };
@@ -2535,13 +2680,13 @@ function vueGestion() {
   const LIMITE_TRAV = 6;
   const toutVoir = GH().tout;
   const visibles = toutVoir ? liste : liste.slice(0, LIMITE_TRAV);
-  const lignes = visibles.map((w) => {
+  const lignes = visibles.flatMap((w) => {
     const sel = h('select', { class: 'in', style: 'min-width:170px', 'aria-label': 'Atelier de ' + w.prenom + ' ' + w.nom, onChange: (e) => changerAtelier(w, e.target.value) },
       g.ateliers.map((a) => h('option', { value: a.id }, a.nom)));
     sel.value = w.atelier_id;
     const gh = GH();
     const enEdition = gh.ed === w.id;
-    return h('tr', { class: w.actif ? '' : 'off' },
+    const ligneW = h('tr', { class: w.actif ? '' : 'off' },
       h('td', {}, w.nom), h('td', {}, w.prenom), h('td', {}, sel),
       h('td', {}, enEdition
         ? h('div', { class: 'stack', style: 'gap:10px;min-width:320px' },
@@ -2552,10 +2697,12 @@ function vueGestion() {
         : h('div', { class: 'stack', style: 'gap:6px;align-items:flex-start' },
             h('span', {}, resumeHoraires(horairesDe(w))),
             h('button', { type: 'button', class: 'linkbtn', 'aria-label': 'Modifier les horaires de ' + w.prenom + ' ' + w.nom,
-              onClick: () => { gh.ed = w.id; gh.val = horairesDe(w); vueGestion(); } }, 'Modifier les horaires'))),
+              onClick: () => { gh.ed = w.id; gh.mt = null; gh.val = horairesDe(w); vueGestion(); } }, 'Modifier les horaires'),
+            resumeMiTemps(w))),
       h('td', {}, h('span', { class: 'tag' }, w.actif ? 'Actif' : 'Désactivé')),
       h('td', {}, h('button', { type: 'button', class: w.actif ? 'rm' : 'secondary', style: 'min-height:44px',
         'aria-label': (w.actif ? 'Désactiver ' : 'Réactiver ') + w.prenom + ' ' + w.nom, onClick: () => basculerActif(w) }, w.actif ? 'Désactiver' : 'Réactiver')));
+    return gh.mt && gh.mt.id === w.id && aFonction('mitemps') ? [ligneW, panneauMiTemps(w)] : [ligneW];
   });
 
   const nvNom = h('input', { id: 'nvNom', class: 'in', type: 'text' });
@@ -3036,6 +3183,7 @@ function miniCourbe(valeurs, couleur) {
 // ---------------------------------------------------------------------
 async function chargerReporting(choix) {
   const p = S.profil;
+  await chargerPeriodesH();
   const ancien = S.r || {};
   const now = new Date();
   let annee = choix && choix.annee != null ? choix.annee : (ancien.annee != null ? ancien.annee : now.getFullYear());
@@ -3619,8 +3767,45 @@ const horairesDe = (w) => (w && typeof w.horaires === 'string' && /^[JMA-]{5}$/.
 function creneau(w, iso) {
   const g = dateDepuisISO(iso).getDay();
   if (g < 1 || g > 5) return 'J';
-  const c = horairesDe(w)[g - 1];
+  const c = horairesPour(w, iso)[g - 1];
   return c === '-' ? '' : c;
+}
+
+// ---------------------------------------------------------------------
+// V29 : MI-TEMPS THÉRAPEUTIQUE (horaires aménagés d'une date à une date)
+// Pendant une période, les horaires de la période remplacent les horaires habituels du travailleur.
+// Avant et après la période, les horaires habituels s'appliquent de nouveau. Fonction activable par ESAT (« mitemps »).
+// S.periodesH = { [travailleur_id]: [ { id, debut, fin, horaires } ] }, lu une fois par écran (voir chargerPeriodesH).
+// ---------------------------------------------------------------------
+function periodeDu(w, iso) {
+  const ps = S.periodesH && w ? S.periodesH[w.id] : null;
+  if (ps) for (let i = 0; i < ps.length; i++) if (ps[i].debut <= iso && iso <= ps[i].fin) return ps[i];
+  return null;
+}
+function horairesPour(w, iso) {
+  const p = periodeDu(w, iso);
+  return p ? p.horaires : horairesDe(w);
+}
+async function chargerPeriodesH(esatId) {
+  S.periodesH = {}; S.periodesHErreur = '';
+  if (!S.profil || !aFonction('mitemps')) return;
+  try {
+    let q = sb.from('horaires_periodes').select('id, travailleur_id, debut, fin, horaires, cree_le').order('debut');
+    if (esatId) q = q.eq('esat_id', esatId);
+    else if (S.profil.role === 'super_admin') return;   // l'éditeur n'a pas d'ESAT propre : lu seulement dans « Gérer l'ESAT »
+    const { data, error } = await q;
+    if (error) { S.periodesHErreur = error.message || 'erreur'; return; }
+    (data || []).forEach((r) => {
+      if (!/^[JMA-]{5}$/.test(r.horaires || '')) return;
+      (S.periodesH[r.travailleur_id] = S.periodesH[r.travailleur_id] || []).push({ id: r.id, debut: r.debut, fin: r.fin, horaires: r.horaires });
+    });
+  } catch (e) { S.periodesHErreur = String((e && e.message) || e); }
+}
+const dateJMA = (iso) => (iso ? dateDepuisISO(iso).toLocaleDateString('fr-FR') : '');
+// Périodes d'un travailleur : passées, en cours ou à venir
+function etatPeriode(p) {
+  const auj = aujourdhuiISO();
+  return p.fin < auj ? 'passee' : (p.debut > auj ? 'avenir' : 'cours');
 }
 const LIBELLE_CRENEAU = { J: 'Journée', M: 'Matin', A: 'Après-midi' };
 function resumeHoraires(hr) {
@@ -4239,7 +4424,8 @@ async function vueAide() {
   const admin = [
     q('Comment lire le tableau de bord ?', 'Chaque ligne grisée résume un atelier (présents sur effectif). Une bordure verte signifie que le moniteur a validé la journée. Cliquez sur le nom d’un atelier pour voir le détail de chaque travailleur.',
       'Les week-ends et les jours fermés sont grisés. « Non saisi » compte les jours ouvrés sans statut.'),
-    q('Comment exporter pour la paie ?', 'Dans le tableau de bord, choisissez le mois et l’atelier (ou tous), puis « Exporter (Excel) ». Le fichier contient les totaux par statut. « Fiches mensuelles (PDF) » donne une page par travailleur à signer.'),
+    q('Comment exporter pour la paie ?', 'Dans le tableau de bord, choisissez le mois et l’atelier (ou tous), puis « Exporter (Excel) ». Le fichier a les mêmes colonnes que le tableau de bord (totaux par statut, « Non saisi », et « Repas » et « Prime » si ces fonctions sont activées). Vous pouvez le trier de A à Z ou le filtrer avec les flèches de la ligne de titres : la ligne de total reste en dessous. « Fiches mensuelles (PDF) » donne une page par travailleur à signer.'),
+    q('Puis-je saisir la présence à la place d’un moniteur ?', 'Oui. Ouvrez « Saisie de présence », choisissez l’atelier et le jour, puis cliquez sur « Présent » ou « Absent » comme le ferait le moniteur. Vous pouvez aussi corriger une journée déjà validée, sans la rouvrir. Chaque modification est enregistrée à votre nom (voir le Journal). Un mois clôturé reste verrouillé : rouvrez-le d’abord dans « Reporting ».'),
     q('À quoi sert le Reporting ?', 'Il résume le mois en chiffres et en graphiques : taux de présence, absences par motif, comparaison des ateliers, jours de la semaine les plus touchés, personnes à accompagner. Le bouton « Imprimer / PDF » en sort une page propre.'),
     q('Comment clôturer un mois ?', etapes(['Ouvrez « Reporting » et choisissez le mois terminé.', 'Vérifiez les points d’attention (journées non validées…).', 'Cliquez sur « Clôturer », puis confirmez.']),
       'Plus personne ne peut alors modifier les présences de ce mois. Vous pouvez le rouvrir au même endroit si besoin.'),
@@ -4247,8 +4433,9 @@ async function vueAide() {
     q('À quoi sert le Journal ?', 'Il garde la trace de chaque saisie, modification, validation et clôture : qui, quand, avant/après. Il s’écrit automatiquement et personne ne peut l’effacer : utile en cas de question ou de contrôle.'),
     q('Créer un compte moniteur ou réinitialiser un mot de passe', etapes(['Ouvrez « Gérer l’ESAT », section « Comptes ».', 'Saisissez l’e-mail, choisissez le rôle (et l’atelier pour un moniteur).', 'Notez le mot de passe temporaire affiché et transmettez-le à la personne.']),
       'Le mot de passe que vous donnez est temporaire : à sa première connexion, la personne en choisit un nouveau que vous ne connaîtrez pas. En cas d’oubli, recréez un mot de passe temporaire dans « Gérer l’ESAT ».'),
-    q('Statuts et motifs d’absence', 'Dans « Statuts et motifs », ajoutez les statuts propres à votre ESAT (ex. Formation, Rendez-vous médical) avec une couleur et un code court. Cochez « Compte comme une présence » quand la personne est bien présente (ex. Formation) : le moniteur la trouvera à côté de « Présent ». Sinon le statut est un motif d’absence, à côté de « Absent ».'),
+    q('Statuts et motifs d’absence', 'Dans « Statuts et motifs », ajoutez les statuts propres à votre ESAT (ex. Formation, Rendez-vous médical) avec une couleur et un code court (7 signes au maximum, ex. FORM, STAGE). Cochez « Compte comme une présence » quand la personne est bien présente (ex. Formation) : le moniteur la trouvera à côté de « Présent ». Sinon le statut est un motif d’absence, à côté de « Absent ».'),
     q('Horaires des travailleurs (demi-journées, jours non travaillés)', 'Dans « Gérer l’ESAT », à l’ajout d’un travailleur ou avec « Modifier les horaires », choisissez pour chaque jour du lundi au vendredi : journée, matin, après-midi ou « Ne travaille pas ». Les jours non travaillés sont grisés dans le tableau de bord, les fiches et les exports, et ne comptent pas dans « Non saisi ». Les matins et après-midis sont repérés par M et A (ou « matin » / « après-midi »).'),
+    ...(aFonction('mitemps') ? [q('Mi-temps thérapeutique (horaires aménagés)', 'Dans « Gérer l’ESAT », cliquez sur « Mi-temps thérapeutique » sous les horaires du travailleur. Choisissez la date de début et la date de fin, puis les horaires pour chaque jour (journée, matin, après-midi ou « Ne travaille pas »), avec les modèles rapides. Pendant cette période, ces horaires remplacent les horaires habituels dans la saisie des moniteurs, le tableau de bord et les exports ; avant et après, les horaires habituels reviennent. Vous pouvez supprimer une période à tout moment.')] : []),
     q('Logo et couleur de l’ESAT', 'Dans « Paramètres », ajoutez le logo et choisissez une couleur : ils apparaissent dans l’en-tête, les fiches et les exports Excel.')
   ];
   const editeur = [
