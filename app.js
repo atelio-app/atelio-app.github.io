@@ -106,8 +106,19 @@ function aFonction(cle) {
 // Longueur maximale du code d'un statut (V29 : 7 signes au lieu de 4)
 const CODE_STATUT_MAX = 7;
 
-// Un statut « compte comme une présence » si c'est « Présent » (statut de base) ou si l'ESAT l'a coché.
-function estPresence(s) { return !!s && ((s.code === 'P' && !s.esat_id) || s.compte_presence === true); }
+// Les 4 statuts par défaut (Présent, Absent, Congés payés, Maladie) sont reconnus par leur « clé » (colonne cle de atelio-v30.sql)
+// et non par leur code : l'éditeur peut changer leur code, leur nom et leur couleur. Sans atelio-v30.sql, on retombe sur le code.
+const cleStatut = (s) => (s && !s.esat_id ? (s.cle || s.code) : null);
+const estDefaut = (s, cle) => cleStatut(s) === cle;
+// Les statuts par défaut sont modifiables seulement quand atelio-v30.sql a été lancé (la colonne cle existe).
+const defautsModifiables = (liste) => (liste || []).some((s) => !s.esat_id && 'cle' in s);
+// Le statut Présent a-t-il un second code, « présent avec repas » (réglage de l'éditeur, colonne code_repas) ?
+const deuxCodesPresent = (s) => !!(s && estDefaut(s, 'P') && s.code_repas);
+// Tous les codes pris par un statut (son code, et pour Présent le code « avec repas »), en majuscules
+const codesDuStatut = (s) => [s.code, s.code_repas].filter(Boolean).map((c) => String(c).toUpperCase());
+
+// Un statut « compte comme une présence » si c'est « Présent » (statut par défaut) ou si l'ESAT l'a coché.
+function estPresence(s) { return !!s && (estDefaut(s, 'P') || s.compte_presence === true); }
 function idsPresence(statuts) { return new Set((statuts || []).filter(estPresence).map((x) => x.id)); }
 
 // PRIME : un statut peut ouvrir droit à une prime (nom + montant par journée, colonnes de atelio-v28.sql).
@@ -865,7 +876,7 @@ async function choisirStatut(travailleurId, statutId) {
 async function toutLeMondePresent() {
   const m = S.m;
   if (figee(m)) return;
-  const present = m.statuts.find((s) => s.code === 'P' && !s.esat_id);
+  const present = m.statuts.find((s) => estDefaut(s, 'P'));
   if (!present) return;
   // Les absences prévues sont appliquées à la place de « Présent » pour les personnes concernées
   const lignes = m.travailleurs.filter((w) => creneau(w, m.jour) && !(m.parAdmin && m.saisie[w.id])).map((w) => {
@@ -990,8 +1001,8 @@ function vueMoniteur() {
   // Le moniteur voit « Présent » et « Absent », avec une liste de motifs facultative à côté :
   //  - « Présent » : les statuts qui comptent comme une présence (ex. Formation, Stage), cochés par la direction ;
   //  - « Absent » : tous les autres statuts (Congés payés, Maladie, statuts personnalisés...).
-  const sP = m.statuts.find((s) => s.code === 'P' && !s.esat_id);
-  const sA = m.statuts.find((s) => s.code === 'A' && !s.esat_id);
+  const sP = m.statuts.find((s) => estDefaut(s, 'P'));
+  const sA = m.statuts.find((s) => estDefaut(s, 'A'));
   const motifsPresence = m.statuts.filter((s) => s !== sP && estPresence(s));
   const motifsAbsence = m.statuts.filter((s) => s !== sP && !estPresence(s));
 
@@ -1012,7 +1023,7 @@ function vueMoniteur() {
         h('td', { colspan: avecCantine ? '3' : '2' }, h('span', { class: 'vide-motif' }, 'Ne travaille pas ce jour (horaires)')));
     }
     if (!sP || !sA) {
-      // Sécurité : si les statuts de base manquent, on affiche tous les statuts.
+      // Sécurité : si les statuts par défaut manquent, on affiche tous les statuts.
       return h('tr', {}, identite,
         h('td', { colspan: avecCantine ? '3' : '2' }, h('div', { class: 'opts', role: 'group', 'aria-label': 'Statut de ' + nomW },
           m.statuts.map((s) => bouton(s, s.nom, () => choisirStatut(w.id, s.id), cur === s)))));
@@ -1164,37 +1175,66 @@ async function enregistrerStatut(ctx, nomInput, codeInput) {
   if (code.length > CODE_STATUT_MAX) return echec('Le code est limité à ' + CODE_STATUT_MAX + ' signes (ex. FORM, STAGE).');
   if (!/^#[0-9a-fA-F]{6}$/.test(st.couleur) || contrasteBlanc(st.couleur) < 4.5) return echec('Choisissez une couleur plus foncée : le texte blanc doit rester lisible.');
   const edition = st.edition || null;
-  const existe = st.statuts.some((s) => (s.esat_id === null || s.esat_id === esatId) && s.id !== edition && s.code.toUpperCase() === code);
-  if (existe) return echec('Ce code existe déjà pour cet ESAT : choisissez-en un autre.');
-  const existeNom = st.statuts.some((s) => (s.esat_id === null || s.esat_id === esatId) && s.id !== edition && norm(s.nom) === norm(nom));
+  const cible = edition ? st.statuts.find((s) => s.id === edition) : null;
+  const defaut = !!cible && cible.esat_id === null;   // statut par défaut : commun à tous les ESAT, modifiable par l'éditeur seulement
+  if (defaut && !(S.profil.role === 'super_admin' && defautsModifiables(st.statuts))) return echec('Les statuts par défaut ne peuvent être modifiés que par l’éditeur, une fois atelio-v30.sql lancé dans Supabase.');
+  // Un statut ordinaire ne doit pas reprendre un code ou un nom déjà pris dans son ESAT (par défaut compris).
+  // Un statut par défaut est commun à tous : son code et son nom ne doivent être pris par aucun statut, dans aucun ESAT.
+  const autres = st.statuts.filter((s) => s.id !== edition && (defaut || s.esat_id === null || s.esat_id === esatId));
+  const parCode = autres.find((s) => codesDuStatut(s).includes(code));
+  if (parCode) return echec(defaut ? 'Ce code est déjà utilisé par le statut « ' + parCode.nom + ' » : choisissez-en un autre.' : 'Ce code existe déjà pour cet ESAT : choisissez-en un autre.');
+  const existeNom = autres.some((s) => norm(s.nom) === norm(nom));
   if (existeNom) return echec('Un statut porte déjà ce nom.');
-  const pres = !!st.stPres;
-  const champs = { code, nom, couleur: st.couleur, compte_presence: pres };
-  // Prime : les colonnes ne sont envoyées que si la fonction est activée (atelio-v28.sql lancé)
-  if (aFonction('prime')) {
-    const prime = !!st.stPrime;
-    let montant = null;
-    let nomPrime = null;
-    if (prime) {
-      nomPrime = (st.stPrimeNom || '').trim().slice(0, 40);
-      montant = Number(String(st.stPrimeMontant == null ? '' : st.stPrimeMontant).replace(/\s/g, '').replace(',', '.'));
-      if (!nomPrime) return echec('Donnez un nom à la prime (ex. Prime de formation).');
-      if (!Number.isFinite(montant) || montant <= 0) return echec('Indiquez le montant de la prime par journée, supérieur à 0 (ex. 5,50).');
-      if (montant > 9999.99) return echec('Le montant de la prime est trop élevé.');
-      montant = arrondi2(montant);
+  const champs = { code, nom, couleur: st.couleur };
+  if (defaut) {
+    // Présent : deuxième code facultatif pour « présent avec repas »
+    if (estDefaut(cible, 'P') && 'code_repas' in cible) {
+      if (st.stRepasOn) {
+        const cr = String(st.stCodeRepas || '').trim().toUpperCase();
+        if (!cr) return echec('Indiquez le code « présent avec repas » (ex. PR), ou décochez l’option.');
+        if (cr.length > CODE_STATUT_MAX) return echec('Le code « présent avec repas » est limité à ' + CODE_STATUT_MAX + ' signes.');
+        if (cr === code) return echec('Les deux codes de « ' + nom + ' » doivent être différents.');
+        const pris = autres.find((s) => codesDuStatut(s).includes(cr));
+        if (pris) return echec('Le code « ' + cr + ' » est déjà utilisé par le statut « ' + pris.nom + ' ».');
+        champs.code_repas = cr;
+      } else {
+        champs.code_repas = null;
+      }
     }
-    champs.prime = prime; champs.prime_nom = nomPrime; champs.prime_montant = montant;
+  } else {
+    champs.compte_presence = !!st.stPres;
+    // Prime : les colonnes ne sont envoyées que si la fonction est activée (atelio-v28.sql lancé)
+    if (aFonction('prime')) {
+      const prime = !!st.stPrime;
+      let montant = null;
+      let nomPrime = null;
+      if (prime) {
+        nomPrime = (st.stPrimeNom || '').trim().slice(0, 40);
+        montant = Number(String(st.stPrimeMontant == null ? '' : st.stPrimeMontant).replace(/\s/g, '').replace(',', '.'));
+        if (!nomPrime) return echec('Donnez un nom à la prime (ex. Prime de formation).');
+        if (!Number.isFinite(montant) || montant <= 0) return echec('Indiquez le montant de la prime par journée, supérieur à 0 (ex. 5,50).');
+        if (montant > 9999.99) return echec('Le montant de la prime est trop élevé.');
+        montant = arrondi2(montant);
+      }
+      champs.prime = prime; champs.prime_nom = nomPrime; champs.prime_montant = montant;
+    }
   }
-  const { error } = edition
-    ? await sb.from('statuts').update(champs).eq('id', edition).eq('esat_id', esatId)
-    : await sb.from('statuts').insert({ esat_id: esatId, ordre: 100, ...champs });
+  const res = defaut
+    ? await sb.from('statuts').update(champs).eq('id', edition).is('esat_id', null).select('id')
+    : edition
+      ? await sb.from('statuts').update(champs).eq('id', edition).eq('esat_id', esatId).select('id')
+      : await sb.from('statuts').insert({ esat_id: esatId, ordre: 100, ...champs });
+  const error = res.error;
+  if (error && /(could not find|does not exist).*(code_repas|\bcle\b)|(code_repas|\bcle\b).*(schema cache|does not exist)/i.test(error.message || '')) return echec('La base de données n’est pas encore à jour : lancez d’abord le fichier atelio-v30.sql dans Supabase (SQL Editor).');
   if (error && /prime.*(schema cache|does not exist)|(could not find|does not exist).*prime/i.test(error.message || '')) return echec('La base de données n’est pas encore à jour : lancez d’abord le fichier atelio-v28.sql dans Supabase (SQL Editor).');
   if (error && code.length > 4 && /check constraint|violates/i.test(error.message || '') && /code/i.test(error.message || '')) return echec('La base de données n’accepte pas encore les codes de plus de 4 signes : lancez d’abord le fichier atelio-v29.sql dans Supabase (SQL Editor).');
   if (error && /compte_presence/.test(error.message || '')) return echec('La base de données n’est pas encore à jour : lancez d’abord le fichier atelio-v25.sql dans Supabase (SQL Editor).');
   if (error) return echec((edition ? 'Modification' : 'Ajout') + ' impossible : ' + error.message);
+  // Un refus des règles de sécurité ne renvoie pas d'erreur : simplement aucune ligne modifiée
+  if (edition && !(res.data && res.data.length)) return echec('La modification n’a pas été enregistrée (statut introuvable ou droits insuffisants). Actualisez la page et réessayez.');
   await ctx.reload();
   const neuf = ctx.get();
-  neuf.msgStatut = 'Statut « ' + nom + ' » ' + (edition ? 'modifié.' : 'ajouté.');
+  neuf.msgStatut = 'Statut « ' + nom + ' » ' + (edition ? 'modifié' : 'ajouté') + (defaut ? ' : le changement s’applique à tous les ESAT.' : '.');
   ctx.redraw();
 }
 
@@ -1239,8 +1279,8 @@ function ligneStatut(s) {
     prime ? (s.prime_nom || '') : '', prime && s.prime_montant != null ? Number(s.prime_montant) : ''];
 }
 
-// Fichier modèle : explications, feuille « Statuts » à remplir, feuille « Statuts de base » (pour information)
-async function construireModeleStatuts(base) {
+// Fichier modèle : explications, feuille « Statuts » à remplir, feuille « Statuts par défaut » (pour information)
+async function construireModeleStatuts(defauts) {
   const ExcelJS = await chargerExcelJS();
   const wb = new ExcelJS.Workbook();
   wb.creator = 'Atelio';
@@ -1316,8 +1356,8 @@ async function construireModeleStatuts(base) {
     ['Dans Atelio : Espace éditeur → choisissez l’ESAT → « Statuts de présence de cet ESAT » → « Importer des statuts (Excel) ». Atelio affiche un aperçu : rien n’est créé tant que vous n’avez pas confirmé.', ''],
     ['Les statuts qui existent déjà (même code et même nom) sont ignorés : vous pouvez réimporter le fichier sans créer de doublons.', ''],
     ['', ''],
-    ['Statuts de base', 'T'],
-    ['La feuille « Statuts de base » liste les statuts que tous les ESAT ont déjà (Présent, Absent, Congés payés, Maladie…). Il ne faut pas les recréer.', ''],
+    ['Statuts par défaut', 'T'],
+    ['La feuille « Statuts par défaut » liste les statuts que tous les ESAT ont déjà (Présent, Absent, Congés payés, Maladie…). Il ne faut pas les recréer, ni reprendre leurs codes.', ''],
     ['', ''],
     ['Confidentialité', 'T'],
     ['Ce fichier ne contient que des statuts (des intitulés), aucune donnée sur les personnes.', '']
@@ -1343,7 +1383,7 @@ async function construireModeleStatuts(base) {
   ws.dataValidations.add(plage('E'), ouiNon);
   ws.dataValidations.add(plage('G'), { type: 'decimal', operator: 'between', formulae: [0, 9999.99], allowBlank: true, showErrorMessage: true, errorTitle: 'Montant', error: 'Indiquez un montant en euros, par exemple 5,50.' });
 
-  const wsBase = feuille('Statuts de base', base.map((s) => ({ vals: ligneStatut(s), hex: s.couleur })), false);
+  const wsBase = feuille('Statuts par défaut', defauts.map((s) => ({ vals: ligneStatut(s), hex: s.couleur })), false);
   note(wsBase, 'Statuts communs à tous les ESAT : ils existent déjà, ne les recréez pas.');
   return wb;
 }
@@ -1439,7 +1479,7 @@ function analyserStatuts(lignes, st, esatId) {
     if (!r.code || !r.nom) return refus('le code et le nom sont obligatoires.');
     if (r.code.length > CODE_STATUT_MAX) return refus('code trop long (' + CODE_STATUT_MAX + ' signes au maximum).');
     if (r.nom.length > 40) return refus('nom trop long (40 signes au maximum).');
-    const parCode = existants.find((s) => s.code.toUpperCase() === r.code);
+    const parCode = existants.find((s) => codesDuStatut(s).includes(r.code));   // le code « présent avec repas » compte aussi
     const parNom = existants.find((s) => norm(s.nom) === norm(r.nom));
     if (parCode && parNom && parCode.id === parNom.id) { r.etat = 'doublon'; r.raison = 'existe déjà'; return r; }
     if (parCode) return refus('le code ' + r.code + ' est déjà utilisé par « ' + parCode.nom + ' ».');
@@ -1494,8 +1534,8 @@ async function lireFichierStatuts(ctx, fichier) {
     } else {
       wb = XLSX.read(buf, { type: 'array' });
     }
-    // On lit la feuille « Statuts » en priorité ; on ignore « Lisez-moi » et « Statuts de base ».
-    const noms = wb.SheetNames.filter((n) => !/^(lisez|statuts de base)/.test(norm(n)))
+    // On lit la feuille « Statuts » en priorité ; on ignore « Lisez-moi » et « Statuts par défaut » (ou « de base » dans les anciens modèles).
+    const noms = wb.SheetNames.filter((n) => !/^(lisez|statuts (par defaut|de base))/.test(norm(n)))
       .sort((a, b) => (norm(b) === 'statuts') - (norm(a) === 'statuts'));
     let lu = null;
     for (const n of noms) {
@@ -1595,54 +1635,76 @@ function blocImportStatuts(ctx) {
 function blocStatuts(ctx) {
   const st = ctx.get();
   const esatId = ctx.id();
-  const base = st.statuts.filter((s) => s.esat_id === null);
+  const estEditeur = S.profil.role === 'super_admin';
+  const defauts = st.statuts.filter((s) => s.esat_id === null);
   const perso = st.statuts.filter((s) => s.esat_id === esatId);
-  const edition = st.edition ? perso.find((s) => s.id === st.edition) : null;
+  const defautsOk = estEditeur && defautsModifiables(st.statuts);   // l'éditeur peut modifier les statuts par défaut (atelio-v30.sql lancé)
+  const edition = st.edition ? defauts.concat(perso).find((s) => s.id === st.edition && (s.esat_id !== null || defautsOk)) : null;
+  const editDefaut = !!edition && edition.esat_id === null;
+  const editPresent = editDefaut && estDefaut(edition, 'P') && 'code_repas' in edition;   // Présent : option « deux codes »
   const nom = h('input', { id: 'stNom', class: 'in', type: 'text', maxlength: '40', value: st.stNom || '' });
   const code = h('input', { id: 'stCode', class: 'in', type: 'text', maxlength: String(CODE_STATUT_MAX), value: st.stCode || '' });
+  const codeRepas = h('input', { id: 'stCodeRepas', class: 'in', type: 'text', maxlength: String(CODE_STATUT_MAX), value: st.stCodeRepas || '', placeholder: 'ex. PR' });
   nom.addEventListener('input', () => { st.stNom = nom.value; });
   code.addEventListener('input', () => { code.value = code.value.toUpperCase(); st.stCode = code.value; });
+  codeRepas.addEventListener('input', () => { codeRepas.value = codeRepas.value.toUpperCase(); st.stCodeRepas = codeRepas.value; });
   const faible = contrasteBlanc(st.couleur) < 4.5;
   const dansPalette = COULEURS.some((c) => c.hex.toLowerCase() === st.couleur.toLowerCase());
   const choisir = (hex) => { st.couleur = hex; st.errStatut = ''; st.msgStatut = ''; ctx.redraw(); };
   const modifier = (s) => {
     st.edition = s.id; st.stNom = s.nom; st.stCode = s.code; st.stPres = s.compte_presence === true; st.couleur = s.couleur;
     st.stPrime = s.prime === true; st.stPrimeNom = s.prime_nom || ''; st.stPrimeMontant = s.prime_montant != null ? String(s.prime_montant).replace('.', ',') : '';
+    st.stRepasOn = !!s.code_repas; st.stCodeRepas = s.code_repas || '';
     st.errStatut = ''; st.msgStatut = ''; ctx.redraw();
   };
-  const annuler = () => { st.edition = null; st.stNom = ''; st.stCode = ''; st.stPres = false; st.stPrime = false; st.stPrimeNom = ''; st.stPrimeMontant = ''; st.errStatut = ''; st.msgStatut = ''; ctx.redraw(); };
+  const annuler = () => { st.edition = null; st.stNom = ''; st.stCode = ''; st.stPres = false; st.stPrime = false; st.stPrimeNom = ''; st.stPrimeMontant = ''; st.stRepasOn = false; st.stCodeRepas = ''; st.errStatut = ''; st.msgStatut = ''; ctx.redraw(); };
   const avecPrime = aFonction('prime');
   const primeNom = h('input', { id: 'stPrimeNom', class: 'in', type: 'text', maxlength: '40', value: st.stPrimeNom || '', placeholder: 'ex. Prime de formation' });
   const primeMontant = h('input', { id: 'stPrimeMontant', class: 'in', type: 'text', inputmode: 'decimal', maxlength: '8', value: st.stPrimeMontant || '', placeholder: 'ex. 5,50' });
   primeNom.addEventListener('input', () => { st.stPrimeNom = primeNom.value; });
   primeMontant.addEventListener('input', () => { st.stPrimeMontant = primeMontant.value; });
 
+  // Une seule liste : les statuts par défaut d'abord, puis ceux de l'ESAT
+  const ligne = (s) => {
+    const defaut = s.esat_id === null;
+    return h('li', { class: 'row', 'data-statut': s.code },
+      h('span', { class: 'row', style: 'gap:10px;justify-content:flex-start' }, pastille(s),
+        defaut ? h('span', { class: 'tag', title: 'Statut commun à tous les ESAT' }, 'par défaut') : null,
+        deuxCodesPresent(s) ? h('span', { class: 'tag', title: 'Code affiché dans le tableau de bord quand la personne est présente et mange à la cantine' }, 'avec repas : ' + s.code_repas) : null,
+        !defaut && s.compte_presence === true ? h('span', { class: 'tag' }, 'compte comme présence') : null,
+        !defaut && avecPrime && s.prime === true ? h('span', { class: 'tag tag-prime', title: 'Ce statut ouvre droit à une prime' }, (s.prime_nom || 'Prime') + ' · ' + euros(s.prime_montant) + ' / jour') : null),
+      h('span', { class: 'row', style: 'gap:8px' },
+        !defaut || defautsOk ? h('button', { type: 'button', class: 'linkbtn', 'aria-label': 'Modifier le statut ' + s.nom, onClick: () => modifier(s) }, 'Modifier') : null,
+        !defaut ? h('button', { type: 'button', class: 'rm', 'aria-label': 'Supprimer le statut ' + s.nom, onClick: () => supprimerStatut(ctx, s) }, 'Supprimer') : null));
+  };
+
   return h('div', { class: 'card stack' },
     h('h2', {}, 'Statuts de présence de cet ESAT'),
     ctx === CTX_A ? blocImportStatuts(ctx) : null,
     h('div', { class: 'stack', style: 'gap:8px' },
-      h('h3', {}, 'Statuts de base (identiques pour tous les ESAT)'),
-      h('div', { class: 'chips' }, base.map(pastille)),
-      h('p', { class: 'muted' }, 'Les statuts de base ne peuvent pas être modifiés.')),
-    h('div', { class: 'stack', style: 'gap:8px' },
-      h('h3', {}, 'Statuts propres à cet ESAT'),
-      h('p', { class: 'muted' }, 'Le moniteur voit « Présent » et « Absent ». À côté de « Présent », il peut préciser un motif de présence : les statuts cochés « Compte comme une présence » (ex. Formation, Stage). À côté de « Absent », il choisit le motif parmi les autres statuts : ceux de base et ceux que vous ajoutez ici.'),
-      perso.length === 0 ? h('p', { class: 'muted' }, 'Aucun statut spécifique pour l’instant.') : null,
-      h('ul', { class: 'list', style: 'gap:10px' }, perso.map((s) => h('li', { class: 'row' },
-        h('span', { class: 'row', style: 'gap:10px;justify-content:flex-start' }, pastille(s), s.compte_presence === true ? h('span', { class: 'tag' }, 'compte comme présence') : null,
-          avecPrime && s.prime === true ? h('span', { class: 'tag tag-prime', title: 'Ce statut ouvre droit à une prime' }, (s.prime_nom || 'Prime') + ' · ' + euros(s.prime_montant) + ' / jour') : null),
-        h('span', { class: 'row', style: 'gap:8px' },
-          h('button', { type: 'button', class: 'linkbtn', 'aria-label': 'Modifier le statut ' + s.nom, onClick: () => modifier(s) }, 'Modifier'),
-          h('button', { type: 'button', class: 'rm', 'aria-label': 'Supprimer le statut ' + s.nom, onClick: () => supprimerStatut(ctx, s) }, 'Supprimer')))))),
+      h('h3', {}, 'Statuts de cet ESAT'),
+      h('p', { class: 'muted' }, 'Le moniteur voit « Présent » et « Absent ». À côté de « Présent », il peut préciser un motif de présence : les statuts cochés « Compte comme une présence » (ex. Formation, Stage). À côté de « Absent », il choisit le motif parmi les autres statuts. Les statuts « par défaut » existent pour tous les ESAT ; les autres sont propres à cet ESAT.'),
+      estEditeur
+        ? h('p', { class: 'muted' }, defautsOk ? 'Vous pouvez modifier les statuts par défaut : le changement s’applique à tous les ESAT.' : 'Pour modifier les statuts par défaut (nom, code, couleur), lancez d’abord le fichier atelio-v30.sql dans Supabase (SQL Editor).')
+        : h('p', { class: 'muted' }, 'Les statuts par défaut sont gérés par l’éditeur d’Atelio.'),
+      h('ul', { class: 'list', style: 'gap:10px', id: 'listeStatuts' }, defauts.concat(perso).map(ligne)),
+      perso.length === 0 ? h('p', { class: 'muted' }, 'Aucun statut propre à cet ESAT pour l’instant.') : null),
     h('div', { class: 'stack', style: 'border-top:1px solid #d3d3d8;padding-top:18px' },
-      h('h3', {}, edition ? 'Modifier le statut « ' + edition.nom + ' »' : 'Ajouter un statut pour cet ESAT'),
+      h('h3', {}, edition ? (editDefaut ? 'Modifier le statut par défaut « ' : 'Modifier le statut « ') + edition.nom + ' »' : 'Ajouter un statut pour cet ESAT'),
+      editDefaut ? h('p', { class: 'muted' }, 'Ce statut est commun à tous les ESAT : la modification s’applique partout.') : null,
       h('div', { class: 'fields' },
         h('div', { style: 'flex:2 1 220px' }, h('label', { class: 'lbl', for: 'stNom' }, 'Nom du statut (ex. Formation)'), nom),
-        h('div', { style: 'flex:1 1 120px' }, h('label', { class: 'lbl', for: 'stCode' }, 'Code (' + CODE_STATUT_MAX + ' signes max.)'), code)),
-      h('label', { class: 'row', style: 'justify-content:flex-start;gap:12px;align-items:flex-start' },
+        h('div', { style: 'flex:1 1 120px' }, h('label', { class: 'lbl', for: 'stCode' }, (editPresent && st.stRepasOn ? 'Code « présent sans repas »' : 'Code') + ' (' + CODE_STATUT_MAX + ' signes max.)'), code)),
+      editPresent ? h('div', { class: 'stack', style: 'gap:12px' },
+        h('label', { class: 'row', style: 'justify-content:flex-start;gap:12px;align-items:flex-start' },
+          h('input', { type: 'checkbox', id: 'stRepasOn', class: 'coche', checked: !!st.stRepasOn, onChange: (e) => { st.stRepasOn = e.target.checked; ctx.redraw(); } }),
+          h('span', {}, h('strong', {}, 'Utiliser deux codes : présent avec repas et présent sans repas'), h('br'), h('span', { class: 'muted' }, 'Dans le tableau de bord, une personne présente qui mange à la cantine affiche le code « avec repas » ; les autres présents gardent le code ci-dessus (présent sans repas). Cela ne concerne que les ESAT pour lesquels la cantine est activée.'))),
+        st.stRepasOn ? h('div', { class: 'fields' },
+          h('div', { style: 'flex:1 1 220px' }, h('label', { class: 'lbl', for: 'stCodeRepas' }, 'Code « présent avec repas » (' + CODE_STATUT_MAX + ' signes max.)'), codeRepas)) : null) : null,
+      editDefaut ? null : h('label', { class: 'row', style: 'justify-content:flex-start;gap:12px;align-items:flex-start' },
         h('input', { type: 'checkbox', id: 'stPres', class: 'coche', checked: !!st.stPres, onChange: (e) => { st.stPres = e.target.checked; } }),
         h('span', {}, h('strong', {}, 'Compte comme une présence'), h('br'), h('span', { class: 'muted' }, 'Cochez si cette journée doit compter dans les taux de présence et dans le total « Présent » (ex. Formation, Stage). Le moniteur la choisit alors à côté de « Présent ». Sinon elle compte comme une absence et se choisit à côté de « Absent ».'))),
-      avecPrime ? h('div', { class: 'stack', style: 'gap:12px' },
+      avecPrime && !editDefaut ? h('div', { class: 'stack', style: 'gap:12px' },
         h('label', { class: 'row', style: 'justify-content:flex-start;gap:12px;align-items:flex-start' },
           h('input', { type: 'checkbox', id: 'stPrime', class: 'coche', checked: !!st.stPrime, onChange: (e) => { st.stPrime = e.target.checked; ctx.redraw(); } }),
           h('span', {}, h('strong', {}, 'Ce statut ouvre droit à une prime'), h('br'), h('span', { class: 'muted' }, 'Chaque journée saisie avec ce statut ajoute la prime ci-dessous. Le total par personne apparaît dans la colonne « Prime » du tableau de bord, et le reporting en fait un indicateur.'))),
@@ -1717,7 +1779,7 @@ function vueAdmin() {
         const nb = a.profils.filter((p) => p.esat_id === e.id).length;
         return h('li', {}, h('button', {
           type: 'button', class: 'esatbtn' + (e.id === a.sel ? ' on' : ''), 'aria-pressed': String(e.id === a.sel),
-          onClick: () => { a.sel = e.id; a.errStatut = ''; a.msgStatut = ''; a.errImport = ''; a.msgImport = ''; a.importStatuts = null; a.stNom = ''; a.stCode = ''; a.stPres = false; a.stPrime = false; a.stPrimeNom = ''; a.stPrimeMontant = ''; a.edition = null; vueAdmin(); }
+          onClick: () => { a.sel = e.id; a.errStatut = ''; a.msgStatut = ''; a.errImport = ''; a.msgImport = ''; a.importStatuts = null; a.stNom = ''; a.stCode = ''; a.stPres = false; a.stPrime = false; a.stPrimeNom = ''; a.stPrimeMontant = ''; a.stRepasOn = false; a.stCodeRepas = ''; a.edition = null; vueAdmin(); }
         }, h('span', {}, e.nom), h('small', {}, nb + (nb > 1 ? ' comptes' : ' compte'))));
       }))
     ),
@@ -1831,7 +1893,7 @@ async function chargerAdminEsat(choix) {
   if (ko) return vueMessage('Chargement impossible', ko.error.message);
 
   const pres = {}; const cant = {};
-  pr.data.forEach((r) => { pres[r.travailleur_id + '|' + r.jour] = r.statut_id; if (r.cantine === true) cant[r.travailleur_id + '|' + r.jour] = true; });
+  pr.data.forEach((r) => { pres[r.travailleur_id + '|' + r.jour] = r.statut_id; if (r.cantine === true || r.cantine === false) cant[r.travailleur_id + '|' + r.jour] = r.cantine; });
   const valid = {};
   va.data.forEach((r) => { valid[r.atelier_id + '|' + r.jour] = true; });
 
@@ -1968,7 +2030,7 @@ async function construireClasseur(o) {
     entete(ws.getCell(5, c), new Date(Date.UTC(o.annee, o.mois, x.j)), fond);
     ws.getCell(5, c).numFmt = 'dd/mm';
   });
-  const libellesTot = o.colsTot.map((c) => c.label).concat(['Non saisi']);
+  const libellesTot = o.colsTot.map((c) => c.nomLong || c.label).concat(['Non saisi']);   // Excel : noms complets (pas de survol dans un tableur)
   libellesTot.forEach((t, i) => enteteDouble(PREM_TOT + i, t, i === 0 ? 'FF2F7B3A' : MARQUE));
   if (avecRepas) enteteDouble(COL_REPAS, 'Repas', MARQUE);
   if (primes) enteteDouble(COL_PRIME, 'Prime', MARQUE);
@@ -2175,6 +2237,17 @@ async function exporterExcel(o) {
   }
 }
 
+// Ce que montre une case du tableau de bord : le code du statut et son nom complet (affiché au survol).
+// Si Présent a deux codes (atelio-v30.sql) et que la cantine est activée : un code pour « présent avec repas », l'autre pour « présent sans repas ».
+function affichageStatut(s, mange, cantine) {
+  if (cantine && deuxCodesPresent(s)) {
+    if (mange === true) return { code: s.code_repas, nom: s.nom + ' avec repas' };
+    if (mange === false) return { code: s.code, nom: s.nom + ' sans repas' };
+    return { code: s.code, nom: s.nom + ' (repas non précisé)' };
+  }
+  return { code: s.code, nom: s.nom };
+}
+
 function vueAdminEsat() {
   const d = S.d;
   const n = nbJours(d.annee, d.mois);
@@ -2212,31 +2285,44 @@ function vueAdminEsat() {
       const off = !s && !x.we && !cr;   // ne travaille pas ce jour-là (horaires)
       if (s) cpt[s.id] = (cpt[s.id] || 0) + 1;
       else if (!x.we && !off && x.j <= jusqua) manque++;
-      return { x, s, off, cr };
+      return { x, s, off, cr, mange: d.cant ? d.cant[w.id + '|' + x.iso] : undefined };
     });
     return { w, cells, cpt, manque, repas, prime: arrondi2(prime), nbPrime };
   });
   const avecRepas = aFonction('cantine');
 
   // Colonnes de totaux : Présent, total des absences, puis un motif par colonne.
-  // Les motifs sont les statuts de l'ESAT (de base + ceux ajoutés pour lui par l'éditeur).
-  const sA = d.statuts.find((s) => s.code === 'A' && !s.esat_id);
+  // Les motifs sont les statuts de l'ESAT (par défaut + ceux ajoutés pour lui par l'éditeur).
+  const sA = d.statuts.find((s) => estDefaut(s, 'A'));
   const absences = d.statuts.filter((s) => !idsP.has(s.id));
   const colsTot = [{ label: 'Présent', ids: Array.from(idsP) }, { label: 'Total absences', ids: absences.map((s) => s.id) }]
-    .concat(absences.map((s) => ({ label: (s === sA ? 'Non précisé' : s.nom), ids: [s.id] })));
+    .concat(absences.map((s) => ({
+      label: s.code,                                          // tableau de bord : le code, le nom complet s'affiche au survol
+      titre: s === sA ? s.nom + ' (non précisé)' : s.nom,
+      nomLong: s === sA ? 'Non précisé' : s.nom,              // export Excel et fiches : le nom complet
+      ids: [s.id]
+    })));
   const somme = (c, cpt) => c.ids.reduce((tot, id) => tot + (cpt[id] || 0), 0);
   d.calc = { info, details, colsTot, somme };
-  const entetesTotaux = colsTot.map((c) => h('th', { class: 'tot' }, c.label))
+  const entetesTotaux = colsTot.map((c) => h('th', { class: 'tot', title: c.titre || null }, c.label))
     .concat([h('th', { class: 'tot', title: 'Jours du lundi au vendredi sans statut saisi' }, 'Non saisi'), avecRepas ? h('th', { class: 'tot', title: 'Repas pris à la cantine dans le mois' }, 'Repas') : null,
       avecPrime ? h('th', { class: 'tot', title: 'Total des primes du mois : chaque journée avec un statut qui ouvre droit à une prime' }, 'Prime') : null]);
   const entetesJours = info.map((x) => h('th', { class: x.we ? 'we' : '', title: x.ferie || null }, h('div', {}, x.lettre), h('div', {}, String(x.j))));
 
-  const cellulesJours = (l) => l.cells.map(({ x, s, off, cr }) => s
-    ? h('td', { class: 'c' + (x.we ? ' we' : ''), title: cr === 'M' || cr === 'A' ? LIBELLE_CRENEAU[cr] : null },
-        h('span', { class: 'pill', style: '--c:' + couleurSure(s.couleur) }, s.nom + (cr === 'M' ? ' · matin' : cr === 'A' ? ' · après-midi' : '')))
-    : off
+  // Une case = le code du statut (le nom complet s'affiche au survol, et se lit avec un lecteur d'écran).
+  // Statut Présent à deux codes (cantine activée) : « présent avec repas » et « présent sans repas ».
+  const cellulesJours = (l) => l.cells.map(({ x, s, off, cr, mange }) => {
+    if (s) {
+      const a = affichageStatut(s, mange, avecRepas);
+      const demi = cr === 'M' ? ' · matin' : cr === 'A' ? ' · après-midi' : '';
+      return h('td', { class: 'c' + (x.we ? ' we' : ''), title: a.nom + demi },
+        h('span', { class: 'sr' }, a.nom + demi + ' '),
+        h('span', { class: 'pill', 'aria-hidden': 'true', style: '--c:' + couleurSure(s.couleur) }, a.code + demi));
+    }
+    return off
       ? h('td', { class: 'c vide we', title: 'Ne travaille pas ce jour (horaires)' }, '')
-      : h('td', { class: 'c vide' + (x.we ? ' we' : ''), title: cr === 'M' || cr === 'A' ? LIBELLE_CRENEAU[cr] : null }, x.we ? '' : (cr === 'M' ? 'M' : cr === 'A' ? 'A' : '\u00b7')));
+      : h('td', { class: 'c vide' + (x.we ? ' we' : ''), title: cr === 'M' || cr === 'A' ? LIBELLE_CRENEAU[cr] : null }, x.we ? '' : (cr === 'M' ? 'M' : cr === 'A' ? 'A' : '\u00b7'));
+  });
   const totauxLigne = (l) => [
     colsTot.map((c) => h('td', { class: 'tot' }, String(somme(c, l.cpt)))),
     h('td', { class: 'tot' }, String(l.manque)),
@@ -2374,7 +2460,10 @@ function vueAdminEsat() {
 
   const legende = h('div', { class: 'card stack' },
     h('h3', {}, 'Légende'),
-    h('div', { class: 'chips' }, d.statuts.map(pastille)),
+    h('div', { class: 'chips' }, d.statuts.flatMap((s) => (avecRepas && deuxCodesPresent(s))
+      ? [pastille({ ...s, nom: s.nom + ' sans repas' }), pastille({ ...s, code: s.code_repas, nom: s.nom + ' avec repas' })]
+      : [pastille(s)])),
+    h('p', { class: 'muted' }, 'Dans le tableau, chaque case affiche le code du statut : passez le curseur dessus pour voir le nom complet.'),
     h('p', { class: 'muted' }, vueAtelier
       ? 'Un point = aucun statut saisi ce jour-là. « Non saisi » compte les jours du lundi au vendredi sans statut, jours fériés compris. « Total absences » additionne tous les motifs d’absence, détaillés dans les colonnes qui suivent. Les jours fermés (fériés, fermetures) sont grisés comme les week-ends et ne comptent pas dans « Non saisi ».'
       : 'Les lignes grisées résument chaque atelier (présents sur effectif ; bordure verte = journée validée par le moniteur ; fond gris = saisie en cours ; point = rien saisi). En dessous, chaque travailleur avec son statut du jour. « Non saisi » compte les jours du lundi au vendredi sans statut, jours fériés compris. « Total absences » additionne tous les motifs d’absence, détaillés dans les colonnes qui suivent.'));
@@ -2423,7 +2512,7 @@ function ficheTravailleur(d, l, nomAtelier, k) {
   const tableJours = (cells) => h('table', { class: 'tbl' },
     h('thead', {}, h('tr', {}, h('th', {}, 'Jour'), h('th', {}, 'Statut'))),
     h('tbody', {}, cells.map(ligne)));
-  const resume = c.colsTot.map((col, i) => ({ label: col.label, n: c.somme(col, l.cpt), cle: i }))
+  const resume = c.colsTot.map((col, i) => ({ label: col.nomLong || col.label, n: c.somme(col, l.cpt), cle: i }))
     .filter((r) => r.cle < 2 || r.n > 0)
     .concat([{ label: 'Non saisi', n: l.manque }]);
 
@@ -3636,8 +3725,8 @@ async function chargerReporting(choix) {
 
 function calculerReporting(r) {
   const parId = Object.fromEntries(r.statuts.map((s) => [s.id, s]));
-  const statutP = r.statuts.find((s) => s.code === 'P' && !s.esat_id) || r.statuts[0];
-  const statutA = r.statuts.find((s) => s.code === 'A' && !s.esat_id);
+  const statutP = r.statuts.find((s) => estDefaut(s, 'P')) || r.statuts[0];
+  const statutA = r.statuts.find((s) => estDefaut(s, 'A'));
   const idsP = idsPresence(r.statuts);
   const statutsAbs = r.statuts.filter((s) => !idsP.has(s.id));
   const atelierDe = Object.fromEntries(r.travailleurs.map((w) => [w.id, w.atelier_id]));
@@ -4589,8 +4678,8 @@ function blocAbsencesPrevues(c) {
   const parId = Object.fromEntries(c.statuts.map((s) => [s.id, s]));
   const parTrav = Object.fromEntries(c.workers.map((w) => [w.id, w]));
   const nomAtelier = (id) => (c.ateliers.find((a) => a.id === id) || {}).nom || '';
-  const motifs = c.statuts.filter((s) => !(s.code === 'P' && !s.esat_id));
-  const sansP = (s) => (s.code === 'A' && !s.esat_id ? 'Absent (non précisé)' : s.nom);
+  const motifs = c.statuts.filter((s) => !estDefaut(s, 'P'));
+  const sansP = (s) => (estDefaut(s, 'A') ? 'Absent (non précisé)' : s.nom);
   const actifs = c.workers.filter((w) => w.actif).sort(parNomPrenom);
   const auj = aujourdhuiISO();
 
