@@ -2272,7 +2272,16 @@ async function gestion(action, messageOk) {
   vueGestion();
 }
 
-function refuser(texte) { S.g.err = texte; S.g.msg = ''; vueGestion(); }
+function refuser(texte) { S.g.err = texte; S.g.msg = ''; S.g.msgCompte = ''; S.g.errCompte = ''; vueGestion(); }
+
+// Message affiché DANS le bloc « Comptes » (le message du haut de page ne se voit pas quand on est en bas)
+function retourCompte(texte, erreur) {
+  const g = S.g;
+  g.msg = ''; g.err = ''; g.msgCompte = erreur ? '' : texte; g.errCompte = erreur ? texte : '';
+  vueGestion();
+  const el = document.getElementById('g-comptes');
+  if (el) el.scrollIntoView({ block: 'start' });
+}
 
 function ajouterAtelier(input) {
   const g = S.g;
@@ -2482,6 +2491,25 @@ async function nouveauMotDePasse(c, mdpIn) {
   g.reinit = null;
   g.identifiants = { titre: 'Nouveau mot de passe enregistré. Transmettez-le à la personne :', email: r.data.email, mdp: r.data.mot_de_passe, role: c.role };
   vueGestion();
+}
+
+// Éditeur : changer l'atelier d'un moniteur. La base (policy « profils_gestion ») réserve l'écriture des profils à l'éditeur.
+// Seuls les ateliers du même ESAT sont proposés. Le moniteur voit son nouvel atelier à sa prochaine ouverture de l'application.
+async function changerAtelierCompte(c, atelierId) {
+  const g = S.g;
+  if (g.occupe || !atelierId || atelierId === c.atelier_id) return;
+  if (S.profil.role !== 'super_admin' || c.role !== 'moniteur') return;
+  const nouveau = g.ateliers.find((a) => a.id === atelierId);
+  if (!nouveau) return retourCompte('Cet atelier n’appartient pas à cet ESAT.', true);
+  const ancien = g.ateliers.find((a) => a.id === c.atelier_id);
+  g.occupe = true; g.err = ''; g.msg = '';
+  vueGestion();
+  const r = await sb.from('profils').update({ atelier_id: atelierId }).eq('id', c.id).eq('esat_id', g.esatId).eq('role', 'moniteur').select('id');
+  g.occupe = false;
+  if (r.error) return retourCompte('Impossible de changer l’atelier : ' + r.error.message, true);
+  if (!r.data || !r.data.length) return retourCompte('Le changement n’a pas été enregistré. Actualisez la page et réessayez.', true);
+  await chargerGestion(true);
+  retourCompte(c.email + ' est maintenant rattaché(e) à l’atelier « ' + nouveau.nom + ' »' + (ancien ? ' (avant : « ' + ancien.nom + ' »)' : '') + '. La personne verra son nouvel atelier en rouvrant Atelio ou en actualisant la page.');
 }
 
 async function basculerCompte(c) {
@@ -2754,10 +2782,16 @@ function vueGestion() {
   const cpPrenom = h('input', { id: 'cpPrenom2', class: 'in', type: 'text', maxlength: '40', autocomplete: 'off' });
   const cpMdp = h('input', { id: 'cpMdp', class: 'in', type: 'text', autocomplete: 'off', style: 'max-width:340px' });
   const cpAt = h('select', { id: 'cpAt', class: 'in' }, g.ateliers.map((a) => h('option', { value: a.id }, a.nom)));
+  const selecteurAtelierCompte = (c) => {
+    const sel = h('select', { class: 'in', style: 'min-width:170px', disabled: g.occupe, 'aria-label': 'Atelier de ' + c.email, onChange: (e) => changerAtelierCompte(c, e.target.value) },
+      (g.ateliers.some((a) => a.id === c.atelier_id) ? [] : [h('option', { value: '' }, '— Choisir un atelier —')]).concat(g.ateliers.map((a) => h('option', { value: a.id }, a.nom))));
+    sel.value = g.ateliers.some((a) => a.id === c.atelier_id) ? c.atelier_id : '';
+    return sel;
+  };
   const lignesComptes = g.comptes.map((c) => h('tr', { class: c.actif ? '' : 'off' },
     h('td', {}, c.email),
     h('td', {}, ROLES[c.role] || c.role),
-    h('td', {}, c.role === 'moniteur' ? (nomAtelier[c.atelier_id] || '—') : '—'),
+    h('td', {}, c.role !== 'moniteur' ? '—' : (estSuper && g.ateliers.length ? selecteurAtelierCompte(c) : (nomAtelier[c.atelier_id] || '—'))),
     h('td', {}, h('span', { class: 'tag' }, c.actif ? 'Actif' : 'Désactivé')),
     h('td', {}, c.id === S.user.id ? 'Vous' : h('div', { class: 'row', style: 'gap:8px;justify-content:flex-start' },
       h('button', { type: 'button', class: 'secondary', style: 'min-height:44px', disabled: g.occupe,
@@ -2784,7 +2818,9 @@ function vueGestion() {
     : null;
   const blocComptes = h('section', { class: 'card stack', 'aria-labelledby': 'g-comptes' },
     h('h2', { id: 'g-comptes' }, 'Comptes (accès à Atelio)'),
-    h('p', { class: 'muted' }, 'Seules les personnes ajoutées ici peuvent se connecter. Un moniteur ne voit et ne remplit que son atelier.'),
+    h('p', { class: 'muted' }, 'Seules les personnes ajoutées ici peuvent se connecter. Un moniteur ne voit et ne remplit que son atelier.' + (estSuper ? ' Vous pouvez changer l’atelier d’un moniteur directement dans la colonne « Atelier ».' : '')),
+    g.msgCompte ? h('p', { class: 'ok', role: 'status' }, g.msgCompte) : null,
+    g.errCompte ? h('p', { class: 'err', role: 'alert' }, g.errCompte) : null,
     identifiants,
     formReinit,
     h('div', { class: 'scroll' }, h('table', { class: 'tbl' },
