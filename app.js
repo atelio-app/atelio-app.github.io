@@ -1213,6 +1213,176 @@ async function supprimerStatut(ctx, statut) {
   ctx.redraw();
 }
 
+// ---------------------------------------------------------------------
+// ÉDITEUR : export des statuts d'un ESAT et fichier modèle (Excel)
+// Les deux fichiers ont les mêmes colonnes, pour qu'un export serve aussi de modèle à un autre ESAT.
+// ---------------------------------------------------------------------
+const COLONNES_STATUTS = [
+  { titre: 'Code', largeur: 12 },
+  { titre: 'Nom du statut', largeur: 34 },
+  { titre: 'Couleur', largeur: 18 },
+  { titre: 'Compte comme une présence ?', largeur: 24 },
+  { titre: 'Compte comme prime ?', largeur: 20 },
+  { titre: 'Nom de la prime', largeur: 28 },
+  { titre: 'Montant par journée (€)', largeur: 22 }
+];
+
+// Nom lisible d'une couleur : celui de la palette, sinon son code (#RRGGBB)
+function nomCouleurStatut(hex) {
+  const c = COULEURS.find((x) => x.hex.toLowerCase() === String(hex || '').toLowerCase());
+  return c ? c.nom : String(hex || '').toUpperCase();
+}
+function ligneStatut(s) {
+  const prime = s.prime === true;
+  return [s.code, s.nom, nomCouleurStatut(s.couleur), estPresence(s) ? 'Oui' : 'Non', prime ? 'Oui' : 'Non',
+    prime ? (s.prime_nom || '') : '', prime && s.prime_montant != null ? Number(s.prime_montant) : ''];
+}
+
+async function construireClasseurStatuts(o) {
+  const ExcelJS = await chargerExcelJS();
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'Atelio';
+  wb.created = new Date();
+  const ENCRE = 'FF0B3558', GRIS = 'FF5B5F6A', BLANC = 'FFFFFFFF';
+  const fin = { style: 'thin', color: { argb: 'FFD9D9DE' } };
+  const bordure = { top: fin, left: fin, bottom: fin, right: fin };
+  const NB_LIGNES = 200;   // lignes préparées (listes déroulantes) dans le fichier modèle
+  const nbCol = COLONNES_STATUTS.length;
+
+  const feuilleStatuts = (nom, lignes, o2) => {
+    const ws = wb.addWorksheet(nom, { views: [{ state: 'frozen', ySplit: 1 }] });
+    COLONNES_STATUTS.forEach((c, i) => {
+      ws.getColumn(i + 1).width = c.largeur;
+      const cell = ws.getCell(1, i + 1);
+      cell.value = c.titre;
+      cell.font = { bold: true, color: { argb: BLANC }, size: 11 };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: ENCRE } };
+      cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+      cell.border = bordure;
+    });
+    ws.getRow(1).height = 36;
+    const total = o2.lignesVides ? NB_LIGNES : lignes.length;
+    for (let k = 0; k < total; k++) {
+      const r = 2 + k;
+      const l = lignes[k];
+      for (let c = 1; c <= nbCol; c++) {
+        const cell = ws.getCell(r, c);
+        cell.border = bordure;
+        cell.alignment = { vertical: 'middle', horizontal: (c >= 3 && c <= 5) || c === 7 ? 'center' : 'left' };
+        if (l && l.vals[c - 1] !== '' && l.vals[c - 1] != null) cell.value = l.vals[c - 1];
+        if (l && l.exemple) cell.font = { italic: true, color: { argb: GRIS } };
+      }
+      // Couleur : la cellule prend la couleur du statut
+      if (l && l.hex) {
+        const cc = ws.getCell(r, 3);
+        cc.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: argb(couleurSure(l.hex)) } };
+        cc.font = { bold: true, color: { argb: BLANC } };
+      }
+      if (l) ws.getCell(r, 7).numFmt = '#,##0.00';
+    }
+    if (o2.validations) {
+      // Une règle par colonne, posée sur toute la plage d'un coup (une règle par cellule créait des plages qui se chevauchent : Excel proposait de « réparer » le fichier)
+      const liste = COULEURS.map((c) => c.nom).join(',');
+      const plage = (col) => col + '2:' + col + (NB_LIGNES + 1);
+      const ouiNon = { type: 'list', allowBlank: true, formulae: ['"Oui,Non"'], showErrorMessage: true, errorTitle: 'Oui ou Non', error: 'Choisissez Oui ou Non dans la liste.' };
+      ws.dataValidations.add(plage('A'), { type: 'textLength', operator: 'between', formulae: [1, CODE_STATUT_MAX], allowBlank: true, showErrorMessage: true, errorTitle: 'Code trop long', error: 'Le code est limité à ' + CODE_STATUT_MAX + ' signes (ex. FORM, STAGE).' });
+      ws.dataValidations.add(plage('B'), { type: 'textLength', operator: 'lessThanOrEqual', formulae: [40], allowBlank: true, showErrorMessage: true, errorTitle: 'Nom trop long', error: 'Le nom est limité à 40 signes.' });
+      ws.dataValidations.add(plage('C'), { type: 'list', allowBlank: true, formulae: ['"' + liste + '"'], showErrorMessage: false });
+      ws.dataValidations.add(plage('D'), ouiNon);
+      ws.dataValidations.add(plage('E'), ouiNon);
+      ws.dataValidations.add(plage('G'), { type: 'decimal', operator: 'between', formulae: [0, 9999.99], allowBlank: true, showErrorMessage: true, errorTitle: 'Montant', error: 'Indiquez un montant en euros, par exemple 5,50.' });
+    }
+    ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: Math.max(2, total + 1), column: nbCol } };
+    ws.pageSetup = { orientation: 'landscape', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 };
+    return ws;
+  };
+  const note = (ws, col, lignes) => lignes.forEach((t, i) => {
+    const cell = ws.getCell(1 + i, col);
+    cell.value = t;
+    cell.font = { color: { argb: GRIS }, italic: i > 0 };
+  });
+  const lignesDe = (liste) => liste.map((s) => ({ vals: ligneStatut(s), hex: s.couleur }));
+
+  if (o.modele) {
+    const lm = wb.addWorksheet('Lisez-moi');
+    lm.getColumn(1).width = 95;
+    lm.pageSetup = { orientation: 'portrait', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 };
+    const titre = lm.getCell(1, 1);
+    titre.value = 'Atelio · Fichier modèle des statuts';
+    titre.font = { size: 16, bold: true, color: { argb: ENCRE } };
+    const lignes = [
+      ['', ''],
+      ['À quoi sert ce fichier', 'T'],
+      ['Lister les statuts propres à un ESAT (par exemple Formation, Stage, Rendez-vous médical) avant de les saisir dans Atelio.', ''],
+      ['', ''],
+      ['Comment le remplir (feuille « Statuts »)', 'T'],
+      ['1. Une ligne par statut. Effacez la ligne d’exemple (en gris).', ''],
+      ['2. Code : 7 signes au maximum (par exemple FORM, STAGE). Chaque code est unique.', ''],
+      ['3. Nom du statut : ce que verra le moniteur (40 signes au maximum).', ''],
+      ['4. Couleur : choisissez dans la liste. Vous pouvez aussi écrire un code #RRGGBB, assez foncé pour que le texte blanc reste lisible.', ''],
+      ['5. Compte comme une présence ? Oui si la personne est bien présente (Formation, Stage) : le moniteur le choisit alors à côté de « Présent ». Non si c’est un motif d’absence.', ''],
+      ['6. Compte comme prime ? À remplir seulement si la fonction « Primes liées aux statuts » est activée pour l’ESAT. Oui = chaque journée avec ce statut ouvre droit à une prime : indiquez alors son nom et son montant par journée en euros.', ''],
+      ['', ''],
+      ['Statuts de base', 'T'],
+      ['La feuille « Statuts de base » liste les statuts que tous les ESAT ont déjà (Présent, Absent, Congés payés, Maladie…). Il ne faut pas les recréer.', ''],
+      ['', ''],
+      ['Confidentialité', 'T'],
+      ['Ce fichier ne contient que des statuts (des intitulés), aucune donnée sur les personnes.', '']
+    ];
+    lignes.forEach(([t, type], i) => {
+      const cell = lm.getCell(2 + i, 1);
+      cell.value = t;
+      cell.alignment = { wrapText: true, vertical: 'top' };
+      cell.font = type === 'T' ? { bold: true, size: 12, color: { argb: ENCRE } } : { size: 11 };
+    });
+    const ws = feuilleStatuts('Statuts', [{ vals: ['FORM', 'Formation (exemple, à effacer)', 'Turquoise', 'Oui', 'Non', '', ''], hex: '#1F6F94', exemple: true }], { lignesVides: true, validations: true });
+    note(ws, 9, ['Une ligne par statut. Effacez l’exemple en gris.']);
+    ws.getColumn(9).width = 50;
+  } else {
+    const ws = feuilleStatuts('Statuts', lignesDe(o.perso), { lignesVides: false, validations: false });
+    ws.getColumn(9).width = 50;
+    note(ws, 9, ['ESAT : ' + o.esat, 'Édité le ' + new Date().toLocaleDateString('fr-FR') + ' · ' + o.perso.length + ' statut(s) propre(s) à cet ESAT']);
+  }
+  const wsBase = feuilleStatuts('Statuts de base', lignesDe(o.base), { lignesVides: false, validations: false });
+  wsBase.getColumn(9).width = 60;
+  note(wsBase, 9, ['Statuts communs à tous les ESAT : ils existent déjà, ne les recréez pas.']);
+  return wb;
+}
+
+async function enregistrerClasseur(wb, nomFichier) {
+  const buf = await wb.xlsx.writeBuffer();
+  const url = URL.createObjectURL(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+  const a = h('a', { href: url, download: nomFichier });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+// Bouton de l'éditeur : « Exporter les statuts » (modele = false) ou « Télécharger le modèle » (modele = true)
+async function fichierStatuts(ctx, modele) {
+  const st = ctx.get();
+  if (S.profil.role !== 'super_admin' || st.exportEnCours) return;
+  const esat = (S.a.esats || []).find((e) => e.id === ctx.id());
+  if (!esat) return;
+  st.exportEnCours = true; st.msgExport = ''; st.errExport = '';
+  try {
+    const base = st.statuts.filter((s) => s.esat_id === null);
+    const perso = st.statuts.filter((s) => s.esat_id === esat.id);
+    const wb = await construireClasseurStatuts({ esat: esat.nom, base, perso, modele });
+    const slug = String(esat.nom).normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^\w]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase() || 'esat';
+    const nomFichier = modele ? 'atelio-modele-statuts.xlsx' : 'atelio-statuts-' + slug + '-' + aujourdhuiISO() + '.xlsx';
+    await enregistrerClasseur(wb, nomFichier);
+    st.msgExport = modele
+      ? 'Le modèle « ' + nomFichier + ' » a été téléchargé.'
+      : 'Le fichier « ' + nomFichier + ' » a été téléchargé : ' + (perso.length === 0 ? 'cet ESAT n’a pas encore de statut propre, il contient seulement les statuts de base.' : perso.length + ' statut(s) propre(s) à ' + esat.nom + ' et les statuts de base.');
+  } catch (e) {
+    st.errExport = 'Le fichier n’a pas pu être créé : ' + (e && e.message ? e.message : e);
+  }
+  st.exportEnCours = false;
+  ctx.redraw();
+}
+
 function blocStatuts(ctx) {
   const st = ctx.get();
   const esatId = ctx.id();
@@ -1240,6 +1410,13 @@ function blocStatuts(ctx) {
 
   return h('div', { class: 'card stack' },
     h('h2', {}, 'Statuts de présence de cet ESAT'),
+    ctx === CTX_A ? h('div', { class: 'stack', style: 'gap:10px' },
+      h('div', { class: 'row', style: 'justify-content:flex-start;gap:12px' },
+        h('button', { type: 'button', class: 'secondary', id: 'btnExportStatuts', onClick: () => fichierStatuts(ctx, false) }, 'Exporter les statuts (Excel)'),
+        h('button', { type: 'button', class: 'secondary', id: 'btnModeleStatuts', onClick: () => fichierStatuts(ctx, true) }, 'Télécharger le modèle Excel')),
+      h('p', { class: 'muted' }, 'L’export contient les statuts de base et ceux de cet ESAT. Le modèle est un fichier à remplir (avec les explications) : il permet à un ESAT de préparer ses statuts avant que vous les saisissiez ici.'),
+      st.errExport ? h('p', { class: 'err', role: 'alert' }, st.errExport) : null,
+      st.msgExport ? h('p', { class: 'ok', role: 'status' }, st.msgExport) : null) : null,
     h('div', { class: 'stack', style: 'gap:8px' },
       h('h3', {}, 'Statuts de base (identiques pour tous les ESAT)'),
       h('div', { class: 'chips' }, base.map(pastille)),
@@ -1337,7 +1514,7 @@ function vueAdmin() {
         const nb = a.profils.filter((p) => p.esat_id === e.id).length;
         return h('li', {}, h('button', {
           type: 'button', class: 'esatbtn' + (e.id === a.sel ? ' on' : ''), 'aria-pressed': String(e.id === a.sel),
-          onClick: () => { a.sel = e.id; a.errStatut = ''; a.msgStatut = ''; a.stNom = ''; a.stCode = ''; a.stPres = false; a.stPrime = false; a.stPrimeNom = ''; a.stPrimeMontant = ''; a.edition = null; vueAdmin(); }
+          onClick: () => { a.sel = e.id; a.errStatut = ''; a.msgStatut = ''; a.errExport = ''; a.msgExport = ''; a.stNom = ''; a.stCode = ''; a.stPres = false; a.stPrime = false; a.stPrimeNom = ''; a.stPrimeMontant = ''; a.edition = null; vueAdmin(); }
         }, h('span', {}, e.nom), h('small', {}, nb + (nb > 1 ? ' comptes' : ' compte'))));
       }))
     ),
