@@ -142,7 +142,7 @@ function pageAvec(contenu, large) {
 
 async function deconnexion() {
   await sb.auth.signOut();
-  S.user = null; S.profil = null; S.m = null; S.a = null; S.t = null; S.c = null; S.accueil = null; S.prefs = { prenom: '', rappels: [] }; S.mdpFait = false; S.supEd = undefined; S.supMsg = null; S.msg = null; S.periodesH = {}; S.gh = null;
+  S.user = null; S.profil = null; S.m = null; S.a = null; S.t = null; S.c = null; S.accueil = null; S.prefs = { prenom: '', rappels: [] }; S.mdpFait = false; S.supEd = undefined; S.supMsg = null; S.msg = null; S.periodesH = {}; S.gh = null; S.dt = null;
   vueConnexion();
 }
 
@@ -207,7 +207,7 @@ function onglets(actif) {
   const role = S.profil && S.profil.role;
   const onglets = [['accueil', 'Accueil', () => chargerAccueil()]];
   if (role === 'moniteur') onglets.push(['saisie', 'Saisie du jour', () => chargerMoniteur()]);
-  else if (role === 'super_admin') onglets.push(['editeur', 'Espace éditeur', () => chargerAdmin()]);
+  else if (role === 'super_admin') onglets.push(['editeur', 'Espace éditeur', () => chargerAdmin()], ['data', 'Data', () => chargerData()]);
   else onglets.push(['tableau', 'Tableau de bord', () => chargerAdminEsat()], ['saisie', 'Saisie de présence', () => chargerMoniteur()], ...(aFonction('reporting') ? [['reporting', 'Reporting', () => chargerReporting()]] : []), ...(aFonction('planning') ? [['planning', 'Planning', () => chargerPlanning()]] : []), ...(aFonction('journal') ? [['journal', 'Journal', () => chargerJournal()]] : []), ['gestion', 'Gérer l’ESAT', () => chargerGestion()], ['statuts', 'Statuts et motifs', () => chargerStatutsEsat()], ['parametres', 'Paramètres', () => chargerParametres()]);
   return h('nav', { class: 'tabs', 'aria-label': 'Sections' }, onglets.map(([id, libelle, aller]) =>
     h('button', { type: 'button', class: 'tabbtn' + (actif === id ? ' on' : ''), 'aria-pressed': String(actif === id), onClick: aller }, libelle)));
@@ -4907,6 +4907,560 @@ function vueJournal() {
 }
 
 // ---------------------------------------------------------------------
+// DATA (éditeur) : activité des ESAT clients, pastilles, pistes d'accompagnement, carnet de suivi, bilan imprimable (V31)
+// Les chiffres viennent de la fonction sécurisée « data_esat » (atelio-v31.sql) : des totaux et des dates,
+// jamais un nom de travailleur, un statut personnel, une présence individuelle ni une adresse e-mail.
+// État : S.dt = { esats, bruts, carnet, vue: 'apercu' | 'esat' | 'bilan', sel, type, ref, brut, calc, choix, form, ... }
+// ---------------------------------------------------------------------
+const SEUILS_DATA = { vert: 0.9, orange: 0.7, joursOrange: 7, joursRouge: 14, jourCloture: 10, rattrapage: 0.4, fenetre: 30 };
+const PERIODES_DATA = { mois: { libelle: 'Mois', n: 1 }, trimestre: { libelle: 'Trimestre', n: 3 }, semestre: { libelle: 'Semestre', n: 6 } };
+const NIVEAUX_DATA = {
+  vert: { libelle: 'En forme', couleur: '#2F7B3A' },
+  orange: { libelle: 'À surveiller', couleur: '#B34700' },
+  rouge: { libelle: 'À contacter', couleur: '#A12D2D' },
+  gris: { libelle: 'Pas encore démarré', couleur: '#476788' }
+};
+const OFFRES_DATA = { moniteurs: 'Formation moniteurs', administrateur: 'Formation administrateur', import: 'Aide à l’import des travailleurs', cantine: 'Paramétrage de la cantine' };
+const COULEUR_MEME_JOUR = '#004EBA';
+const COULEUR_RATTRAPAGE = '#8FB3E8';
+
+const jour10 = (iso) => String(iso).slice(0, 10);
+const dateFr = (iso) => dateDepuisISO(jour10(iso)).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' });
+const dateFrCourte = (iso) => dateDepuisISO(jour10(iso)).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: 'numeric' });
+// Nombre de jours (calendaires) entre une date ou un horodatage et aujourd'hui
+function joursDepuis(ts) {
+  if (!ts) return null;
+  const d = new Date(ts);
+  const a = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const n = new Date(); const b = new Date(n.getFullYear(), n.getMonth(), n.getDate());
+  return Math.max(0, Math.round((b - a) / 86400000));
+}
+const ilYa = (n) => (n == null ? 'jamais' : n === 0 ? 'aujourd’hui' : n === 1 ? 'hier' : 'il y a ' + n + ' jours');
+const pluriel = (n, un, plusieurs) => nf(n) + ' ' + (n > 1 ? plusieurs : un);
+
+// Bornes du mois, du trimestre ou du semestre civil qui contient la date « refIso »
+function bornesPeriode(type, refIso) {
+  const d = dateDepuisISO(refIso);
+  const n = PERIODES_DATA[type].n;
+  const m0 = Math.floor(d.getMonth() / n) * n;
+  return { debut: isoJour(d.getFullYear(), m0, 1), fin: isoDe(new Date(d.getFullYear(), m0 + n, 0)), annee: d.getFullYear(), m0, n };
+}
+const decalerPeriode = (type, refIso, delta) => { const b = bornesPeriode(type, refIso); return isoDe(new Date(b.annee, b.m0 + delta * b.n, 1)); };
+function libellePeriode(type, b) {
+  if (type === 'mois') return libelleMois(b.annee, b.m0);
+  if (type === 'trimestre') return 'T' + (b.m0 / 3 + 1) + ' ' + b.annee + ' (' + moisCourt(b.annee, b.m0) + ' à ' + moisCourt(b.annee, b.m0 + 2) + ')';
+  return (b.m0 === 0 ? '1er' : '2e') + ' semestre ' + b.annee;
+}
+
+// Fonction activée pour cet ESAT ? (même règle que aFonction, mais pour l'ESAT dont on lit les chiffres)
+function fonctionEsat(brut, cle) {
+  const f = brut && brut.esat && brut.esat.fonctions;
+  if (f && typeof f[cle] === 'boolean') return f[cle];
+  const d = FONCTIONS.find((x) => x.cle === cle);
+  return d ? d.defaut : false;
+}
+const anneesEntre = (debut, fin) => { const r = []; for (let a = +debut.slice(0, 4); a <= +fin.slice(0, 4); a++) r.push(a); return r; };
+
+// Jours attendus : du lundi au vendredi, hors jours fériés et fermetures de l'ESAT
+function joursOuvres(debut, fin, fermes) {
+  const out = [];
+  for (let iso = debut; iso <= fin; iso = decalerJour(iso, 1)) {
+    const g = dateDepuisISO(iso).getDay();
+    if (g >= 1 && g <= 5 && !fermes[iso]) out.push(iso);
+  }
+  return out;
+}
+
+// Activité d'un ESAT sur [debut, fin] (la fin est plafonnée à hier : la journée en cours n'est pas comptée).
+// Un atelier compte à partir de son premier jour d'activité ; sans travailleur actif ou jamais utilisé, il est signalé à part.
+function activiteSur(brut, debut, fin, fermes, auj) {
+  const hier = decalerJour(auj, -1);
+  const f = fin < hier ? fin : hier;
+  const jours = f >= debut ? joursOuvres(debut, f, fermes) : [];
+  const ateliers = (brut.ateliers || []).map((a) => {
+    const base = { id: a.id, nom: a.nom, travailleurs: a.travailleurs_actifs || 0, derniereSaisie: a.derniere_saisie || null, attendus: 0, valides: 0, rattrapage: 0, taux: null };
+    if (!base.travailleurs) return { ...base, etat: 'sans-travailleur' };
+    if (!a.premiere_activite) return { ...base, etat: 'pas-demarre' };
+    const attendus = jours.filter((j) => j >= jour10(a.premiere_activite));
+    const set = new Set(attendus);
+    let valides = 0; let rattrapage = 0;
+    (brut.validations || []).forEach((v) => {
+      if (v.atelier_id !== a.id || !set.has(jour10(v.jour))) return;
+      valides++;
+      if (jour10(v.le) > jour10(v.jour)) rattrapage++;
+    });
+    return { ...base, etat: 'actif', attendus: attendus.length, valides, rattrapage, taux: attendus.length ? valides / attendus.length : null };
+  });
+  const somme = (k) => ateliers.reduce((t, a) => t + a[k], 0);
+  const attendus = somme('attendus'); const valides = somme('valides'); const rattrapage = somme('rattrapage');
+  return {
+    debut, fin: f, ateliers, attendus, valides, rattrapage,
+    taux: attendus ? valides / attendus : null,
+    partMemeJour: valides ? (valides - rattrapage) / valides : null
+  };
+}
+
+// Mois par mois sur les « nb » derniers mois se terminant dans le mois de « finIso »
+function serieMensuelle(brut, finIso, nb, fermes, auj) {
+  const d = dateDepuisISO(finIso);
+  const out = [];
+  for (let i = nb - 1; i >= 0; i--) {
+    const dt = new Date(d.getFullYear(), d.getMonth() - i, 1);
+    const debut = isoDe(dt); const fin = isoDe(new Date(dt.getFullYear(), dt.getMonth() + 1, 0));
+    out.push({ a: dt.getFullYear(), m: dt.getMonth(), ...activiteSur(brut, debut, fin, fermes, auj) });
+  }
+  return out;
+}
+
+// Mois terminés d'une période et état de leur clôture (à temps = avant le 10 du mois suivant)
+function cloturesPeriode(brut, b, auj) {
+  const mois = [];
+  for (let k = 0; k < b.n; k++) {
+    const dt = new Date(b.annee, b.m0 + k, 1);
+    const debut = isoDe(dt); const fin = isoDe(new Date(dt.getFullYear(), dt.getMonth() + 1, 0));
+    if (fin >= auj) break;
+    if (!(brut.ateliers || []).some((a) => a.premiere_activite && jour10(a.premiere_activite) <= fin)) continue;
+    const c = (brut.clotures || []).find((x) => jour10(x.mois) === debut);
+    const limite = isoDe(new Date(dt.getFullYear(), dt.getMonth() + 1, SEUILS_DATA.jourCloture));
+    mois.push({ a: dt.getFullYear(), m: dt.getMonth(), cloture: !!c, le: c ? jour10(c.cloture_le) : null, aTemps: !!c && jour10(c.cloture_le) <= limite, enRetard: !c && auj > limite });
+  }
+  return { mois, cloturesNb: mois.filter((x) => x.cloture).length, aTempsNb: mois.filter((x) => x.aTemps).length };
+}
+
+// Le mois précédent aurait dû être clôturé : on est après le 10 et il ne l'est pas (si la clôture est activée pour l'ESAT)
+function clotureEnRetard(brut, auj) {
+  if (!fonctionEsat(brut, 'reporting')) return null;
+  const d = dateDepuisISO(auj);
+  if (d.getDate() <= SEUILS_DATA.jourCloture) return null;
+  const dt = new Date(d.getFullYear(), d.getMonth() - 1, 1);
+  const debut = isoDe(dt); const fin = isoDe(new Date(dt.getFullYear(), dt.getMonth() + 1, 0));
+  if (!(brut.ateliers || []).some((a) => a.premiere_activite && jour10(a.premiere_activite) <= fin)) return null;
+  if ((brut.clotures || []).some((x) => jour10(x.mois) === debut)) return null;
+  return { a: dt.getFullYear(), m: dt.getMonth() };
+}
+
+// Pastille : vert, orange, rouge, ou gris si l'ESAT n'a encore rien saisi. Seuils dans SEUILS_DATA.
+function evaluerEsat(brut, auj) {
+  const fermes = mapFermes(brut.jours_fermes, anneesEntre(decalerJour(auj, -SEUILS_DATA.fenetre - 31), auj));
+  const act = activiteSur(brut, decalerJour(auj, -SEUILS_DATA.fenetre), decalerJour(auj, -1), fermes, auj);
+  const comptes = brut.comptes || {};
+  const jamaisSaisi = !(brut.ateliers || []).some((a) => a.premiere_activite);
+  const jamais = !comptes.derniere_activite;
+  const sansActivite = jamais ? null : joursDepuis(comptes.derniere_activite);
+  const retard = clotureEnRetard(brut, auj);
+  const raisons = [];
+  let niveau = 'vert';
+  const monter = (n) => { const ordre = ['vert', 'orange', 'rouge']; if (ordre.indexOf(n) > ordre.indexOf(niveau)) niveau = n; };
+  if (jamaisSaisi && jamais) {
+    return { niveau: 'gris', raisons: ['Aucune saisie ni connexion pour l’instant.'], act, fermes, sansActivite, retard, comptes };
+  }
+  if (act.taux != null) {
+    if (act.taux < SEUILS_DATA.orange) { monter('rouge'); raisons.push('Seulement ' + pct(act.taux) + ' des journées validées sur 30 jours.'); }
+    else if (act.taux < SEUILS_DATA.vert) { monter('orange'); raisons.push(pct(act.taux) + ' des journées validées sur 30 jours (objectif ' + pct(SEUILS_DATA.vert) + ').'); }
+  }
+  if (jamais || sansActivite > SEUILS_DATA.joursRouge) { monter('rouge'); raisons.push(jamais ? 'Aucun compte n’a jamais été utilisé.' : 'Aucune activité depuis ' + sansActivite + ' jours.'); }
+  else if (sansActivite > SEUILS_DATA.joursOrange) { monter('orange'); raisons.push('Aucune activité depuis ' + sansActivite + ' jours.'); }
+  if (retard) { monter('rouge'); raisons.push('Le mois de ' + minuscule(libelleMois(retard.a, retard.m)) + ' n’est pas encore clôturé.'); }
+  if (!raisons.length) raisons.push(act.taux != null ? pct(act.taux) + ' des journées validées sur 30 jours, activité récente.' : 'Activité récente.');
+  return { niveau, raisons, act, fermes, sansActivite, retard, comptes };
+}
+
+// Pistes d'accompagnement : une phrase pour l'éditeur, une phrase pour le client (bilan), et l'offre concernée
+function pistesData(brut, ev, act, auj) {
+  const p = [];
+  const comptes = brut.comptes || {};
+  const ateliers = brut.ateliers || [];
+  const total = ateliers.reduce((t, a) => t + (a.travailleurs_actifs || 0), 0);
+  const ajouter = (id, offre, interne, client) => p.push({ id, offre, interne, client });
+  if (!total) {
+    ajouter('sans-travailleur', 'import', 'Aucun travailleur actif n’est enregistré : proposer une aide à l’import des travailleurs (fichier Excel).',
+      'Aucun travailleur n’est encore enregistré : nous pouvons vous aider à importer votre liste depuis un fichier Excel.');
+  } else {
+    ateliers.filter((a) => !a.travailleurs_actifs).forEach((a) => ajouter('atelier-vide-' + a.id, 'import',
+      'L’atelier « ' + a.nom + ' » n’a aucun travailleur actif : vérifier avec l’administrateur, une aide à l’import est possible.',
+      'L’atelier « ' + a.nom + ' » n’a pas encore de travailleur : nous pouvons vous aider à compléter la liste.'));
+  }
+  if (comptes.admins_jamais > 0) {
+    ajouter('admin-jamais', 'administrateur', 'Le compte administrateur n’a jamais été utilisé : proposer une formation administrateur.',
+      'Le compte administrateur n’a pas encore été utilisé : une formation administrateur vous permettrait de prendre en main le tableau de bord, les exports et la clôture.');
+  }
+  if (comptes.moniteurs_jamais > 0) {
+    const n = comptes.moniteurs_jamais;
+    ajouter('moniteurs-jamais', 'moniteurs', pluriel(n, 'compte moniteur n’a', 'comptes moniteurs n’ont') + ' jamais été utilisé' + (n > 1 ? 's' : '') + ' : vérifier que l’identifiant et le mot de passe provisoire ont bien été transmis, puis proposer une formation moniteurs.',
+      pluriel(n, 'compte moniteur n’a', 'comptes moniteurs n’ont') + ' pas encore été utilisé' + (n > 1 ? 's' : '') + ' : une courte formation moniteurs permettrait de ' + (n > 1 ? 'les lancer' : 'le lancer') + '.');
+  }
+  if (ev.sansActivite != null && ev.sansActivite > SEUILS_DATA.joursRouge) {
+    ajouter('inactif', 'moniteurs', 'Aucune activité depuis ' + ev.sansActivite + ' jours : reprendre contact ; une formation moniteurs peut relancer l’usage.',
+      'L’activité a ralenti (aucune saisie depuis ' + ev.sansActivite + ' jours) : une formation moniteurs peut relancer l’usage.');
+  }
+  if (act.taux != null && act.taux < SEUILS_DATA.orange) {
+    ajouter('taux-bas', 'moniteurs', 'Seulement ' + pct(act.taux) + ' des journées sont validées : rappeler le geste « Valider la journée » lors d’une formation moniteurs.',
+      'Seulement ' + pct(act.taux) + ' des journées sont validées : une formation moniteurs rappellerait comment valider chaque journée.');
+  }
+  if (act.valides >= 10 && act.partMemeJour != null && 1 - act.partMemeJour >= SEUILS_DATA.rattrapage) {
+    ajouter('rattrapage', 'moniteurs', pct(1 - act.partMemeJour) + ' des journées sont validées après coup : rappeler les rappels personnels (« Mon compte ») et le geste du jour, en formation moniteurs.',
+      'Une journée sur ' + nf(Math.round(1 / (1 - act.partMemeJour))) + ' environ est validée après coup : un rappel des bons gestes (et des rappels personnels) peut aider.');
+  }
+  if (act.taux != null && act.taux >= 0.8) {
+    act.ateliers.filter((a) => a.etat === 'actif' && a.taux != null && a.taux < SEUILS_DATA.orange && a.attendus >= 5).slice(0, 2).forEach((a) => ajouter('atelier-bas-' + a.id, 'moniteurs',
+      'L’atelier « ' + a.nom + ' » valide moins que les autres (' + pct(a.taux) + ') : en parler avec l’administrateur, former le moniteur.',
+      'L’atelier « ' + a.nom + ' » valide moins souvent ses journées (' + pct(a.taux) + ') : un temps de formation avec son moniteur peut aider.'));
+  }
+  if (ev.retard) {
+    const mois = minuscule(libelleMois(ev.retard.a, ev.retard.m));
+    ajouter('cloture-retard', 'administrateur', 'Le mois de ' + mois + ' n’est pas clôturé : proposer une formation administrateur (Reporting, clôture et exports).',
+      'Le mois de ' + mois + ' n’est pas encore clôturé : une formation administrateur vous guide pas à pas (Reporting, clôture, exports pour la paie).');
+  }
+  if (!fonctionEsat(brut, 'cantine')) {
+    ajouter('cantine', 'cantine', 'La cantine n’est pas activée : à proposer si l’ESAT a une cantine (paramétrage de la cantine).',
+      'Si votre ESAT a une cantine, nous pouvons vous aider à activer et paramétrer le suivi des repas.');
+  }
+  return p;
+}
+
+// Points forts à valoriser en rendez-vous
+function pointsForts(brut, ev, act, cl) {
+  const f = [];
+  const comptes = brut.comptes || {};
+  if (act.taux != null && act.taux >= SEUILS_DATA.vert) f.push(pct(act.taux) + ' des journées attendues sont validées.');
+  if (act.partMemeJour != null && act.valides >= 10 && act.partMemeJour >= 0.7 && act.taux != null && act.taux >= SEUILS_DATA.orange) f.push('La plupart des journées sont validées le jour même (' + pct(act.partMemeJour) + ').');
+  const totalComptes = (comptes.admins || 0) + (comptes.moniteurs || 0);
+  if (totalComptes > 0 && comptes.actifs_30j === totalComptes) f.push('Tous les comptes ont été utilisés ces 30 derniers jours.');
+  if (cl && cl.mois.length && cl.aTempsNb === cl.mois.length) f.push(cl.mois.length > 1 ? 'Tous les mois ont été clôturés dans les temps.' : 'Le mois a été clôturé dans les temps.');
+  return f;
+}
+
+// Tout ce qu'il faut pour afficher la page d'un ESAT (et son bilan)
+function calculerDataEsat(dt) {
+  const auj = aujourdhuiISO();
+  const brut = dt.brut;
+  const b = bornesPeriode(dt.type, dt.ref);
+  const prec = bornesPeriode(dt.type, decalerPeriode(dt.type, dt.ref, -1));
+  const fermes = mapFermes(brut.jours_fermes, anneesEntre(decalerJour(auj, -800), auj));
+  const act = activiteSur(brut, b.debut, b.fin, fermes, auj);
+  const actPrec = activiteSur(brut, prec.debut, prec.fin, fermes, auj);
+  const serie = serieMensuelle(brut, b.fin < auj ? b.fin : auj, 6, fermes, auj);
+  const cl = cloturesPeriode(brut, b, auj);
+  const ev = evaluerEsat(brut, auj);
+  return { auj, b, prec, fermes, act, actPrec, serie, cl, ev, pistes: pistesData(brut, ev, act, auj), forts: pointsForts(brut, ev, act, cl), enCours: b.fin >= auj };
+}
+
+// ---------------------------------------------------------------------
+// Chargement
+// ---------------------------------------------------------------------
+const lireDataEsat = (esatId, debut, fin) => sb.rpc('data_esat', { p_esat: esatId, p_debut: debut, p_fin: fin });
+const dataIndispo = (error) => !!error && /data_esat|csm_suivi|schema cache|does not exist|could not find/i.test(error.message || '');
+const MSG_DATA_INDISPO = 'L’onglet Data n’est pas encore activé sur votre base de données : exécutez d’abord le fichier atelio-v31.sql dans Supabase (SQL Editor).';
+
+async function chargerData(opts) {
+  navPrincipale('data');
+  render(pageAvec([h('p', { class: 'muted' }, 'Chargement…')], true));
+  const auj = aujourdhuiISO();
+  const es = await sb.from('esats').select('id, nom, cree_le').order('cree_le');
+  if (es.error) return vueMessage('Chargement impossible', es.error.message);
+  const ancien = S.dt || {};
+  const dt = { esats: es.data || [], bruts: {}, erreurs: {}, carnet: [], indispo: false, vue: 'apercu', sel: null, type: ancien.type || 'trimestre', ref: auj, form: { jour: auj, note: '', action: '', prochain: '' }, choix: {}, msg: '', err: '' };
+  const [res, cn] = await Promise.all([
+    Promise.all(dt.esats.map((e) => lireDataEsat(e.id, decalerJour(auj, -45), auj))),
+    sb.from('csm_suivi').select('*').order('jour', { ascending: false })
+  ]);
+  res.forEach((r, i) => {
+    if (r.error) { dt.erreurs[dt.esats[i].id] = r.error.message; if (dataIndispo(r.error)) dt.indispo = true; }
+    else dt.bruts[dt.esats[i].id] = r.data;
+  });
+  if (cn.error) { if (dataIndispo(cn.error)) dt.indispo = true; } else dt.carnet = cn.data || [];
+  S.dt = dt;
+  if (opts && opts.esat && !dt.indispo) return ouvrirDataEsat(opts.esat);
+  vueData();
+}
+
+// Ouvre la page d'un ESAT : une seule lecture couvre la période choisie, la précédente, six mois de courbe et les 30 derniers jours
+async function ouvrirDataEsat(id, opts) {
+  const dt = S.dt;
+  const auj = aujourdhuiISO();
+  if (opts && opts.type) dt.type = opts.type;
+  if (opts && opts.ref) dt.ref = opts.ref;
+  const b = bornesPeriode(dt.type, dt.ref);
+  const prec = bornesPeriode(dt.type, decalerPeriode(dt.type, dt.ref, -1));
+  const dFin = dateDepuisISO(b.fin < auj ? b.fin : auj);
+  const debutSerie = isoDe(new Date(dFin.getFullYear(), dFin.getMonth() - 5, 1));
+  let debut = [prec.debut, debutSerie, decalerJour(auj, -45)].sort()[0];
+  const plancher = decalerJour(auj, -790);
+  if (debut < plancher) debut = plancher;
+  dt.sel = id; dt.vue = 'esat'; dt.chargement = true;
+  vueDataEsat();
+  const r = await lireDataEsat(id, debut, auj);
+  dt.chargement = false;
+  if (r.error) {
+    dt.err = dataIndispo(r.error) ? MSG_DATA_INDISPO : 'Lecture impossible : ' + r.error.message;
+    dt.brut = null; dt.calc = null;
+  } else {
+    dt.err = '';
+    dt.brut = r.data;
+    dt.calc = calculerDataEsat(dt);
+    if (!dt.choix[id]) dt.choix[id] = {};
+  }
+  vueDataEsat();
+}
+
+// Carnet de suivi (visible de l'éditeur seul)
+async function ajouterNoteCsm() {
+  const dt = S.dt; const f = dt.form;
+  const note = (f.note || '').trim(); const action = (f.action || '').trim();
+  const echec = (t) => { dt.err = t; dt.msg = ''; vueDataEsat(); };
+  if (!note && !action && !f.prochain) return echec('Écrivez une note, une action ou une date de prochain rendez-vous.');
+  if (note.length > 2000) return echec('La note est limitée à 2 000 signes.');
+  if (action.length > 300) return echec('L’action est limitée à 300 signes.');
+  const ligne = { esat_id: dt.sel, jour: f.jour || aujourdhuiISO(), note: note || null, action: action || null, prochain_rdv: f.prochain || null };
+  const { data, error } = await sb.from('csm_suivi').insert(ligne).select('*');
+  if (error) return echec(dataIndispo(error) ? MSG_DATA_INDISPO : 'Enregistrement impossible : ' + error.message);
+  if (!data || !data.length) return echec('La note n’a pas été enregistrée (droits insuffisants).');
+  dt.carnet = [data[0], ...dt.carnet];
+  dt.form = { jour: aujourdhuiISO(), note: '', action: '', prochain: '' };
+  dt.err = ''; dt.msg = 'Note ajoutée au carnet de suivi.';
+  vueDataEsat();
+}
+async function supprimerNoteCsm(n) {
+  const dt = S.dt;
+  const { data, error } = await sb.from('csm_suivi').delete().eq('id', n.id).select('id');
+  if (error || !data || !data.length) { dt.err = 'Suppression impossible' + (error ? ' : ' + error.message : '.'); dt.msg = ''; return vueDataEsat(); }
+  dt.carnet = dt.carnet.filter((x) => x.id !== n.id);
+  dt.err = ''; dt.msg = 'Note supprimée.';
+  vueDataEsat();
+}
+
+// ---------------------------------------------------------------------
+// Affichage
+// ---------------------------------------------------------------------
+function pastilleData(niveau, grande) {
+  const n = NIVEAUX_DATA[niveau];
+  return h('span', { class: 'pastille-data', style: 'display:inline-flex;align-items:center;gap:8px;font-weight:700;color:' + n.couleur + (grande ? ';font-size:17px' : '') },
+    h('span', { 'aria-hidden': 'true', style: 'width:' + (grande ? 16 : 13) + 'px;height:' + (grande ? 16 : 13) + 'px;border-radius:50%;background:' + n.couleur + ';display:inline-block' }), n.libelle);
+}
+
+function notesDe(dt, esatId) { return (dt.carnet || []).filter((n) => n.esat_id === esatId).sort((a, b) => String(b.jour).localeCompare(String(a.jour)) || String(b.cree_le || '').localeCompare(String(a.cree_le || ''))); }
+
+function vueData() {
+  const dt = S.dt;
+  const auj = aujourdhuiISO();
+  navPrincipale('data');
+  const cartes = dt.esats.map((e) => {
+    const brut = dt.bruts[e.id];
+    const notes = notesDe(dt, e.id);
+    const prochain = notes.map((n) => n.prochain_rdv).filter((d) => d && jour10(d) >= auj).sort()[0];
+    const dernier = notes[0];
+    if (!brut) {
+      return h('div', { class: 'card stack' }, h('h2', {}, e.nom), h('p', { class: 'err', role: 'alert' }, dataIndispo({ message: dt.erreurs[e.id] }) ? MSG_DATA_INDISPO : 'Lecture impossible : ' + (dt.erreurs[e.id] || 'erreur inconnue')));
+    }
+    const ev = evaluerEsat(brut, auj);
+    const c = brut.comptes || {};
+    const totalComptes = (c.admins || 0) + (c.moniteurs || 0);
+    return h('div', { class: 'card stack', 'data-esat': e.nom },
+      h('div', { class: 'row', style: 'align-items:flex-start' }, h('h2', {}, e.nom), pastilleData(ev.niveau, true)),
+      h('ul', { class: 'stack', style: 'gap:4px;padding-left:20px;margin:0' }, ev.raisons.map((r) => h('li', { class: 'muted' }, r))),
+      h('dl', { class: 'cols', style: 'gap:10px 28px;margin:0' },
+        [['Journées validées (30 j)', ev.act.taux == null ? '—' : pct(ev.act.taux)],
+          ['Comptes actifs (30 j)', totalComptes ? nf(c.actifs_30j || 0) + ' sur ' + nf(totalComptes) : '—'],
+          ['Dernière activité', c.derniere_activite ? ilYa(joursDepuis(c.derniere_activite)) : 'aucune'],
+          ['Dernier rendez-vous', dernier ? dateFrCourte(dernier.jour) : '—'],
+          ['Prochain rendez-vous', prochain ? dateFrCourte(prochain) : '—']].map(([l, v]) =>
+          h('div', {}, h('dt', { class: 'muted', style: 'font-size:14px' }, l), h('dd', { style: 'margin:0;font-weight:700;font-size:18px' }, v)))),
+      h('div', {}, h('button', { type: 'button', class: 'primary', onClick: () => ouvrirDataEsat(e.id) }, 'Ouvrir le détail et le bilan')));
+  });
+  render(pageAvec([
+    h('div', { class: 'stack', style: 'gap:6px' }, h('p', { class: 'muted' }, 'Espace éditeur'), h('h1', {}, h('em', {}, 'Data'), ' : l’activité des ESAT')),
+    h('p', { class: 'muted' }, 'Des chiffres d’activité pour préparer vos points avec chaque ESAT : journées validées, comptes utilisés, clôtures. Jamais de nom de travailleur, de présence ni de statut personnel. Pastille : vert = en forme, orange = à surveiller, rouge = à contacter, sur les 30 derniers jours.'),
+    dt.indispo ? h('p', { class: 'err', role: 'alert' }, MSG_DATA_INDISPO) : null,
+    dt.esats.length === 0 ? h('p', { class: 'card' }, 'Aucun ESAT pour l’instant : créez-en un dans « Espace éditeur ».') : h('div', { class: 'stack', style: 'gap:16px' }, cartes)
+  ], true));
+}
+
+// Graphique : % de journées validées par mois, en deux parties (validées le jour même / après coup)
+function grapheValidation(serie) {
+  return graphique((w, o) => {
+    const H = 250;
+    const svg = sv('svg', { width: w, height: H, viewBox: `0 0 ${w} ${H}`, class: 'svg' });
+    const y = axeY(svg, w, H, { max: 100, pas: 25 }, (v) => v + ' %');
+    const bande = (w - M.g - M.d) / serie.length;
+    const lc = Math.min(34, bande * 0.55);
+    serie.forEach((x, i) => {
+      const cx = M.g + bande * (i + 0.5);
+      svg.append(sv('text', { x: cx, y: H - 8, 'text-anchor': 'middle', class: 'ax' }, moisCourt(x.a, x.m, x.m === 0 || i === 0)));
+      if (!x.attendus) {
+        svg.append(sv('text', { x: cx, y: y(0) - 8, 'text-anchor': 'middle', class: 'ax' }, '—'));
+        return;
+      }
+      const meme = (x.valides - x.rattrapage) / x.attendus * 100; const tard = x.rattrapage / x.attendus * 100;
+      const h1 = Math.max(meme > 0 ? 2 : 0, y(0) - y(meme)); const h2 = Math.max(tard > 0 ? 2 : 0, y(0) - y(tard));
+      const el = sv('g', {});
+      if (h1) el.append(tard > 0 ? sv('rect', { x: cx - lc / 2, y: y(0) - h1, width: lc, height: h1, fill: COULEUR_MEME_JOUR }) : sv('path', { d: rectBout(cx - lc / 2, y(0) - h1, lc, h1, 'haut'), fill: COULEUR_MEME_JOUR }));
+      if (h2) el.append(sv('path', { d: rectBout(cx - lc / 2, y(0) - h1 - h2, lc, h2, 'haut'), fill: COULEUR_RATTRAPAGE }));
+      const total = x.valides / x.attendus;
+      sensible(el, (px, py) => o.montrer(px, py, libelleMois(x.a, x.m), [
+        { couleur: COULEUR_MEME_JOUR, valeur: nf(x.valides - x.rattrapage), libelle: 'validées le jour même' },
+        { couleur: COULEUR_RATTRAPAGE, valeur: nf(x.rattrapage), libelle: 'validées après coup' },
+        { valeur: nf(x.attendus), libelle: 'journées attendues' }],
+      pct(total) + ' des journées attendues sont validées.'), o);
+      el.setAttribute('aria-label', libelleMois(x.a, x.m) + ' : ' + pct(total) + ' des journées validées');
+      svg.append(el);
+      svg.append(sv('text', { x: cx, y: y(total * 100) - 8, 'text-anchor': 'middle', class: 'val' }, pct(total)));
+    });
+    return svg;
+  }, 'Journées validées par mois : ' + serie.map((x) => libelleMois(x.a, x.m) + ' ' + (x.attendus ? pct(x.valides / x.attendus) : 'aucune journée attendue')).join(', '));
+}
+const legendeValidation = () => h('div', { class: 'leg' },
+  h('span', { class: 'leg-i' }, h('i', { style: 'background:' + COULEUR_MEME_JOUR }), 'Validées le jour même'),
+  h('span', { class: 'leg-i' }, h('i', { style: 'background:' + COULEUR_RATTRAPAGE }), 'Validées après coup'));
+
+function tableauAteliers(act) {
+  const etat = { 'sans-travailleur': 'Aucun travailleur actif', 'pas-demarre': 'Pas encore utilisé' };
+  return h('div', { class: 'scroll' }, h('table', { class: 'tbl' },
+    h('thead', {}, h('tr', {}, ['Atelier', 'Travailleurs actifs', 'Journées attendues', 'Validées', '% validées', 'Dont après coup', 'Dernière saisie'].map((t) => h('th', {}, t)))),
+    h('tbody', {}, act.ateliers.length ? act.ateliers.map((a) => h('tr', {},
+      h('td', {}, a.nom), h('td', {}, nf(a.travailleurs)),
+      a.etat === 'actif'
+        ? [h('td', {}, nf(a.attendus)), h('td', {}, nf(a.valides)), h('td', {}, h('strong', {}, a.taux == null ? '—' : pct(a.taux))), h('td', {}, nf(a.rattrapage))]
+        : h('td', { colspan: '4', class: 'muted' }, etat[a.etat]),
+      h('td', {}, a.derniereSaisie ? dateFrCourte(a.derniereSaisie) : '—'))) : h('tr', {}, h('td', { colspan: '7' }, 'Aucun atelier.')))));
+}
+
+function blocComptesData(brut) {
+  const c = brut.comptes || {};
+  const total = (c.admins || 0) + (c.moniteurs || 0);
+  if (!total) return h('p', { class: 'muted' }, 'Aucun compte actif pour cet ESAT.');
+  return h('div', { class: 'kpis' },
+    tuile('Comptes actifs (30 j)', nf(c.actifs_30j || 0) + ' / ' + nf(total), { sens: (c.actifs_30j || 0) === total ? 'bon' : 'neutre', texte: pluriel(c.actifs_7j || 0, 'actif', 'actifs') + ' sur 7 jours' }),
+    tuile('Administrateurs', nf(c.admins || 0), { sens: c.admins_jamais ? 'mauvais' : 'neutre', texte: c.admins_jamais ? pluriel(c.admins_jamais, 'jamais utilisé', 'jamais utilisés') : 'tous utilisés' }),
+    tuile('Moniteurs', nf(c.moniteurs || 0), { sens: c.moniteurs_jamais ? 'mauvais' : 'neutre', texte: c.moniteurs_jamais ? pluriel(c.moniteurs_jamais, 'jamais utilisé', 'jamais utilisés') : 'tous utilisés' }),
+    tuile('Dernière activité', c.derniere_activite ? ilYa(joursDepuis(c.derniere_activite)) : 'aucune', { sens: 'neutre', texte: 'connexion, saisie ou validation' }));
+}
+
+function tuilesData(calc, brut) {
+  const { act, actPrec, cl } = calc;
+  const nbCl = cl.mois.length;
+  return h('div', { class: 'kpis' },
+    tuile('Journées validées', act.taux == null ? '—' : pct(act.taux),
+      act.taux != null && actPrec.taux != null ? deltaTexte((act.taux - actPrec.taux) * 100, ' pt', true, 'période précédente', 1) : { sens: 'neutre', texte: calc.enCours ? 'période en cours' : 'période terminée' }, null, true),
+    tuile('Validées le jour même', act.partMemeJour == null ? '—' : pct(act.partMemeJour), { sens: 'neutre', texte: act.valides ? nf(act.rattrapage) + ' après coup sur ' + nf(act.valides) : 'aucune journée validée' }),
+    tuile('Mois clôturés', nbCl ? nf(cl.cloturesNb) + ' / ' + nf(nbCl) : '—', { sens: nbCl && cl.aTempsNb === nbCl ? 'bon' : 'neutre', texte: nbCl ? nf(cl.aTempsNb) + ' dans les temps (avant le ' + SEUILS_DATA.jourCloture + ')' : 'aucun mois terminé' }),
+    tuile('Comptes actifs (30 j)', (() => { const c = brut.comptes || {}; const t = (c.admins || 0) + (c.moniteurs || 0); return t ? nf(c.actifs_30j || 0) + ' / ' + nf(t) : '—'; })(), { sens: 'neutre', texte: 'connexion, saisie ou validation' }));
+}
+
+function blocPistes(dt, calc) {
+  const choix = dt.choix[dt.sel] || (dt.choix[dt.sel] = {});
+  const liste = calc.pistes;
+  return h('div', { class: 'stack', style: 'gap:12px' },
+    calc.forts.length ? h('div', { class: 'stack', style: 'gap:6px' }, h('strong', {}, 'À valoriser'), h('ul', { class: 'stack', style: 'gap:4px;padding-left:20px;margin:0' }, calc.forts.map((t) => h('li', {}, t)))) : null,
+    h('strong', {}, 'Pistes d’accompagnement'),
+    liste.length === 0
+      ? h('p', { class: 'muted' }, 'Rien de particulier à proposer pour l’instant.')
+      : h('ul', { class: 'stack', style: 'gap:10px;list-style:none;padding:0;margin:0' }, liste.map((p) => h('li', { class: 'row', style: 'justify-content:flex-start;gap:12px;align-items:flex-start;flex-wrap:nowrap' },
+        h('input', { type: 'checkbox', class: 'coche', id: 'piste-' + p.id, checked: choix[p.id] !== false, 'aria-label': 'Inclure dans le bilan : ' + p.interne, onChange: (e) => { choix[p.id] = e.target.checked; } }),
+        h('label', { for: 'piste-' + p.id, class: 'stack', style: 'gap:4px' }, h('span', {}, p.interne), h('span', { class: 'tag', style: 'align-self:flex-start' }, OFFRES_DATA[p.offre]))))),
+    liste.length ? h('p', { class: 'muted' }, 'Les pistes cochées sont reprises dans le bilan à présenter (avec une formulation adaptée au client).') : null);
+}
+
+function blocCarnet(dt) {
+  const f = dt.form;
+  const notes = notesDe(dt, dt.sel);
+  const saisie = (id, cle, attrs) => { const el = h('input', { id, class: 'in', ...attrs, value: f[cle] || '' }); el.addEventListener('input', () => { f[cle] = el.value; }); return el; };
+  const zone = (id, cle, max, ph) => { const el = h('textarea', { id, class: 'in', rows: '3', maxlength: String(max), placeholder: ph }, f[cle] || ''); el.addEventListener('input', () => { f[cle] = el.value; }); return el; };
+  return h('div', { class: 'stack' },
+    h('p', { class: 'muted' }, 'Vos notes de rendez-vous : visibles de vous seul, jamais dans le bilan.'),
+    h('div', { class: 'fields' },
+      h('div', { style: 'flex:1 1 160px' }, h('label', { class: 'lbl', for: 'csmJour' }, 'Date du rendez-vous'), saisie('csmJour', 'jour', { type: 'date' })),
+      h('div', { style: 'flex:1 1 160px' }, h('label', { class: 'lbl', for: 'csmProchain' }, 'Prochain rendez-vous'), saisie('csmProchain', 'prochain', { type: 'date' }))),
+    h('div', {}, h('label', { class: 'lbl', for: 'csmNote' }, 'Notes'), zone('csmNote', 'note', 2000, 'Ce qui a été dit, ce que l’ESAT a demandé…')),
+    h('div', {}, h('label', { class: 'lbl', for: 'csmAction' }, 'Action à faire'), zone('csmAction', 'action', 300, 'Ex. envoyer le fichier modèle des travailleurs')),
+    h('div', {}, h('button', { type: 'button', class: 'primary', onClick: ajouterNoteCsm }, 'Ajouter au carnet')),
+    notes.length === 0 ? h('p', { class: 'muted' }, 'Aucune note pour cet ESAT pour l’instant.') : h('ul', { class: 'stack', style: 'gap:12px;list-style:none;padding:0;margin:0', id: 'listeCarnet' }, notes.map((n) => h('li', { class: 'card stack', style: 'gap:6px;padding:16px' },
+      h('div', { class: 'row' }, h('strong', {}, dateFr(n.jour)), h('button', { type: 'button', class: 'rm', 'aria-label': 'Supprimer la note du ' + dateFr(n.jour), onClick: () => { if (window.confirm('Supprimer cette note ?')) supprimerNoteCsm(n); } }, 'Supprimer')),
+      n.note ? h('p', { style: 'white-space:pre-wrap;margin:0' }, n.note) : null,
+      n.action ? h('p', { style: 'margin:0' }, h('strong', {}, 'Action : '), n.action) : null,
+      n.prochain_rdv ? h('p', { class: 'muted', style: 'margin:0' }, 'Prochain rendez-vous : ' + dateFr(n.prochain_rdv)) : null))));
+}
+
+function vueDataEsat() {
+  const dt = S.dt;
+  const esat = dt.esats.find((e) => e.id === dt.sel);
+  navPrincipale('data');
+  const retour = h('div', { class: 'noprint' }, h('button', { type: 'button', class: 'secondary', onClick: () => { dt.vue = 'apercu'; dt.err = ''; dt.msg = ''; chargerData(); } }, '‹ Tous les ESAT'));
+  if (dt.chargement || !dt.calc) {
+    return render(pageAvec([retour, h('h1', {}, esat ? esat.nom : 'ESAT'),
+      dt.err ? h('p', { class: 'err', role: 'alert' }, dt.err) : h('p', { class: 'muted' }, 'Chargement des chiffres…')], true));
+  }
+  const calc = dt.calc; const brut = dt.brut;
+  // On ne remonte pas avant le début de l'ESAT : sa création ou, si elle est plus ancienne, sa première activité
+  const dates = [esat && esat.cree_le ? jour10(esat.cree_le) : null, ...(brut.ateliers || []).map((a) => (a.premiere_activite ? jour10(a.premiere_activite) : null))].filter(Boolean).sort();
+  const debutEsat = dates[0] || '0000-00-00';
+  const auj = calc.auj;
+  const peutPrec = calc.b.debut > debutEsat && calc.b.debut > decalerJour(auj, -700);
+  const peutSuiv = calc.b.fin < auj;
+  const choisir = (type) => ouvrirDataEsat(dt.sel, { type, ref: dt.ref });
+  const selType = h('select', { id: 'dataType', class: 'in', style: 'width:auto', 'aria-label': 'Durée de la période', onChange: (e) => choisir(e.target.value) },
+    Object.keys(PERIODES_DATA).map((k) => h('option', { value: k, selected: dt.type === k }, PERIODES_DATA[k].libelle)));
+  const sensibleBtn = (txt, actif, delta) => h('button', { type: 'button', class: 'secondary', disabled: !actif, onClick: () => ouvrirDataEsat(dt.sel, { ref: decalerPeriode(dt.type, dt.ref, delta) }) }, txt);
+  render(pageAvec([
+    retour,
+    h('div', { class: 'row', style: 'align-items:flex-start' },
+      h('div', { class: 'stack', style: 'gap:6px' }, h('p', { class: 'muted' }, 'Data'), h('h1', {}, esat ? esat.nom : 'ESAT')),
+      h('div', { class: 'stack', style: 'gap:4px;align-items:flex-end' }, pastilleData(calc.ev.niveau, true), calc.ev.raisons.map((r) => h('span', { class: 'muted', style: 'font-size:14px' }, r)))),
+    dt.err ? h('p', { class: 'err', role: 'alert' }, dt.err) : null,
+    dt.msg ? h('p', { class: 'ok', role: 'status' }, dt.msg) : null,
+    h('div', { class: 'row', style: 'justify-content:flex-start;gap:12px;align-items:flex-end' },
+      h('div', {}, h('label', { class: 'lbl', for: 'dataType' }, 'Période'), selType),
+      sensibleBtn('‹ Précédente', peutPrec, -1),
+      h('strong', { id: 'libellePeriode', style: 'font-size:18px;padding:0 6px' }, libellePeriode(dt.type, calc.b) + (calc.enCours ? ' · en cours' : '')),
+      sensibleBtn('Suivante ›', peutSuiv, 1),
+      h('button', { type: 'button', class: 'primary', onClick: () => { dt.vue = 'bilan'; window.scrollTo(0, 0); vueDataBilan(); } }, 'Préparer le bilan à présenter')),
+    h('div', { class: 'card stack' }, h('h2', {}, 'En chiffres'), tuilesData(calc, brut)),
+    h('div', { class: 'card stack' }, h('h2', {}, 'Journées validées, mois par mois'),
+      h('p', { class: 'muted' }, 'Part des journées attendues qui ont été validées par le moniteur, sur les six derniers mois.'),
+      grapheValidation(calc.serie), legendeValidation(),
+      donnees(['Mois', 'Journées attendues', 'Validées', 'Dont après coup', '% validées'], calc.serie.map((x) => [libelleMois(x.a, x.m), nf(x.attendus), nf(x.valides), nf(x.rattrapage), x.attendus ? pct(x.valides / x.attendus) : '—']))),
+    h('div', { class: 'card stack' }, h('h2', {}, 'Par atelier'), h('p', { class: 'muted' }, 'Sur la période choisie. Aucun nom de travailleur : seulement des totaux.'), tableauAteliers(calc.act)),
+    h('div', { class: 'card stack' }, h('h2', {}, 'Comptes'), blocComptesData(brut)),
+    h('div', { class: 'card stack' }, h('h2', {}, 'À proposer à cet ESAT'), blocPistes(dt, calc)),
+    h('div', { class: 'card stack' }, h('h2', {}, 'Carnet de suivi'), blocCarnet(dt)),
+    h('details', { class: 'card faq' }, h('summary', {}, 'Comment ces chiffres sont calculés'),
+      h('div', { class: 'stack', style: 'gap:8px;padding:8px 0' },
+        h('p', {}, 'Journées attendues : du lundi au vendredi, hors jours fériés et fermetures déclarés par l’ESAT, pour chaque atelier qui a au moins un travailleur actif, à partir du premier jour où l’atelier a servi. La journée en cours n’est pas comptée.'),
+        h('p', {}, 'Une journée est « validée » quand le moniteur (ou l’administrateur) l’a validée ; « le jour même » veut dire validée à la date de la journée, « après coup » validée plus tard.'),
+        h('p', {}, 'Un compte est « actif » s’il s’est connecté, a saisi ou a validé une journée dans les 7 ou 30 derniers jours (la connexion seule ne suffit pas à repérer un usage sur téléphone).'),
+        h('p', {}, 'Pastille : verte si au moins ' + pct(SEUILS_DATA.vert) + ' des journées sont validées sur 30 jours et qu’il y a eu de l’activité cette semaine ; orange en dessous de ' + pct(SEUILS_DATA.vert) + ' ou après ' + SEUILS_DATA.joursOrange + ' jours sans activité ; rouge en dessous de ' + pct(SEUILS_DATA.orange) + ', après ' + SEUILS_DATA.joursRouge + ' jours sans activité, ou si le mois précédent n’est pas clôturé après le ' + SEUILS_DATA.jourCloture + '. Un ESAT fermé (vacances) peut passer au rouge : c’est un signal pour appeler, pas un verdict.')))
+  ], true));
+}
+
+// Bilan à présenter au client : chiffres, points forts, pistes retenues. Sans notes privées, sans pastille.
+function vueDataBilan() {
+  const dt = S.dt;
+  const esat = dt.esats.find((e) => e.id === dt.sel);
+  const calc = dt.calc; const brut = dt.brut;
+  navPrincipale('data');
+  const choix = dt.choix[dt.sel] || {};
+  const pistes = calc.pistes.filter((p) => choix[p.id] !== false);
+  const c = brut.comptes || {};
+  const totalComptes = (c.admins || 0) + (c.moniteurs || 0);
+  render(pageAvec([
+    h('div', { class: 'row noprint' },
+      h('button', { type: 'button', class: 'secondary', onClick: () => { dt.vue = 'esat'; vueDataEsat(); } }, '‹ Retour aux chiffres'),
+      h('button', { type: 'button', class: 'primary', onClick: () => window.print() }, 'Imprimer ou enregistrer en PDF')),
+    h('div', { class: 'stack', style: 'gap:6px' }, h('p', { class: 'muted' }, 'Bilan d’activité Atelio'), h('h1', {}, esat ? esat.nom : ''), h('p', { class: 'muted', id: 'bilanPeriode' }, libellePeriode(dt.type, calc.b) + (calc.enCours ? ' · période en cours, chiffres au ' + dateFr(calc.auj) : ''))),
+    h('p', {}, 'Ce bilan résume l’activité de votre ESAT dans Atelio : journées validées, comptes utilisés, clôtures de mois. Il ne contient aucune donnée sur les travailleurs.'),
+    h('div', { class: 'card g' }, h('h2', {}, 'En chiffres'), tuilesData(calc, brut)),
+    h('div', { class: 'card g' }, h('h2', {}, 'Journées validées, mois par mois'), grapheValidation(calc.serie), legendeValidation()),
+    h('div', { class: 'card g' }, h('h2', {}, 'Par atelier'), tableauAteliers(calc.act)),
+    totalComptes ? h('div', { class: 'card g' }, h('h2', {}, 'Utilisation des comptes'),
+      h('p', {}, nf(c.actifs_30j || 0) + ' compte' + ((c.actifs_30j || 0) > 1 ? 's' : '') + ' sur ' + nf(totalComptes) + ' utilisé' + ((c.actifs_30j || 0) > 1 ? 's' : '') + ' ces 30 derniers jours (' + pluriel(c.admins || 0, 'administrateur', 'administrateurs') + ', ' + pluriel(c.moniteurs || 0, 'moniteur', 'moniteurs') + ').')) : null,
+    calc.forts.length ? h('div', { class: 'card g' }, h('h2', {}, 'Points forts'), h('ul', { class: 'stack', style: 'gap:6px;padding-left:20px;margin:0' }, calc.forts.map((t) => h('li', {}, t)))) : null,
+    h('div', { class: 'card g', id: 'bilanPistes' }, h('h2', {}, 'Pour aller plus loin'),
+      pistes.length ? h('ul', { class: 'stack', style: 'gap:8px;padding-left:20px;margin:0' }, pistes.map((p) => h('li', {}, p.client, ' ', h('strong', {}, '(' + OFFRES_DATA[p.offre] + ')'))))
+        : h('p', {}, 'Rien de particulier à proposer pour l’instant : continuez ainsi.')),
+    h('p', { class: 'muted', style: 'font-size:12px' }, 'Bilan édité avec Atelio le ' + dateFr(calc.auj) + '.')
+  ], true));
+}
+
+// ---------------------------------------------------------------------
 // AIDE ET SUPPORT
 // ---------------------------------------------------------------------
 async function vueAide() {
@@ -4924,7 +5478,8 @@ async function vueAide() {
     q('Comment prévoir une absence à l’avance ?', 'En bas de la page « Saisie du jour », remplissez « Absences prévues » : la personne, le motif et les dates. Le jour venu, l’absence est déjà proposée.'),
     q('Que veut dire « Ne travaille pas ce jour » ou « Matin » / « Après-midi » ?', 'Chaque travailleur a des horaires réglés par la direction (jours travaillés, matin ou après-midi). Les personnes qui ne travaillent pas ce jour-là sont grisées et ne comptent pas dans les personnes à renseigner. Si elles sont venues exceptionnellement, la direction peut modifier leurs horaires.'),
     q('Pourquoi tout est grisé avec un cadenas 🔒 ?', 'Le mois a été clôturé par la direction : les présences de ce mois ne peuvent plus être modifiées. Si une correction est nécessaire, demandez à la direction de rouvrir le mois.'),
-    q('J’ai oublié mon mot de passe', 'Demandez un nouveau mot de passe à la direction de votre ESAT : elle peut le réinitialiser dans « Gérer l’ESAT ».')
+    q('J’ai oublié mon mot de passe', 'Demandez un nouveau mot de passe à la direction de votre ESAT : elle peut le réinitialiser dans « Gérer l’ESAT ».'),
+    q('Qui voit mon activité ?', 'La direction de votre ESAT voit ce que vous saisissez et valide (c’est son rôle). L’éditeur d’Atelio, lui, ne voit que des totaux d’activité de votre ESAT : combien de journées sont validées, combien de comptes sont utilisés. Il ne voit ni les noms des travailleurs, ni leurs présences, ni les motifs d’absence, ni votre adresse e-mail.')
   ];
   const admin = [
     q('Comment lire le tableau de bord ?', 'Chaque ligne grisée résume un atelier (présents sur effectif). Une bordure verte signifie que le moniteur a validé la journée. Cliquez sur le nom d’un atelier pour voir le détail de chaque travailleur.',
@@ -4941,11 +5496,13 @@ async function vueAide() {
     q('Statuts et motifs d’absence', 'Dans « Statuts et motifs », ajoutez les statuts propres à votre ESAT (ex. Formation, Rendez-vous médical) avec une couleur et un code court (7 signes au maximum, ex. FORM, STAGE). Cochez « Compte comme une présence » quand la personne est bien présente (ex. Formation) : le moniteur la trouvera à côté de « Présent ». Sinon le statut est un motif d’absence, à côté de « Absent ».'),
     q('Horaires des travailleurs (demi-journées, jours non travaillés)', 'Dans « Gérer l’ESAT », à l’ajout d’un travailleur ou avec « Modifier les horaires », choisissez pour chaque jour du lundi au vendredi : journée, matin, après-midi ou « Ne travaille pas ». Les jours non travaillés sont grisés dans le tableau de bord, les fiches et les exports, et ne comptent pas dans « Non saisi ». Les matins et après-midis sont repérés par M et A (ou « matin » / « après-midi »).'),
     ...(aFonction('mitemps') ? [q('Mi-temps thérapeutique (horaires aménagés)', 'Dans « Gérer l’ESAT », cliquez sur « Mi-temps thérapeutique » sous les horaires du travailleur. Choisissez la date de début et la date de fin, puis les horaires pour chaque jour (journée, matin, après-midi ou « Ne travaille pas »), avec les modèles rapides. Pendant cette période, ces horaires remplacent les horaires habituels dans la saisie des moniteurs, le tableau de bord et les exports ; avant et après, les horaires habituels reviennent. Vous pouvez supprimer une période à tout moment.')] : []),
-    q('Logo et couleur de l’ESAT', 'Dans « Paramètres », ajoutez le logo et choisissez une couleur : ils apparaissent dans l’en-tête, les fiches et les exports Excel.')
+    q('Logo et couleur de l’ESAT', 'Dans « Paramètres », ajoutez le logo et choisissez une couleur : ils apparaissent dans l’en-tête, les fiches et les exports Excel.'),
+    q('Que voit l’éditeur d’Atelio sur mon ESAT ?', 'Pour vous accompagner (prise en main, formations, aide à l’import), l’éditeur consulte des chiffres d’activité de votre ESAT : part des journées validées par mois et par atelier, nombre de comptes utilisés, date de la dernière activité, mois clôturés. Il ne voit jamais les noms des travailleurs, leurs présences, leurs statuts ni les motifs d’absence, et il n’a pas accès à vos adresses e-mail dans cet écran. Ces chiffres servent à vous présenter un bilan et à vous proposer de l’aide, jamais à contrôler les personnes.')
   ];
   const editeur = [
     q('Créer un ESAT client', etapes(['Dans « Espace éditeur », saisissez le nom de l’ESAT et ajoutez-le.', 'Ouvrez-le avec « Gérer cet ESAT » pour créer ses ateliers et importer ses travailleurs.', 'Créez ensuite le compte de son administrateur.'])),
-    q('Ce que vous voyez (et ne voyez pas)', 'En tant qu’éditeur, vous gérez les ESAT, les comptes et les statuts, mais vous ne voyez jamais les présences ni les motifs d’absence des travailleurs : ce sont des données sensibles qui restent entre l’ESAT et ses moniteurs.'),
+    q('Ce que vous voyez (et ne voyez pas)', 'En tant qu’éditeur, vous gérez les ESAT, les comptes et les statuts. Vous ne voyez jamais les présences, les statuts personnels ni les motifs d’absence des travailleurs, ni leurs noms dans l’onglet « Data » : ce sont des données sensibles qui restent entre l’ESAT et ses moniteurs.'),
+    q('L’onglet « Data » : à quoi sert-il ?', 'Il montre, pour chaque ESAT client, des chiffres d’activité : part des journées validées (le jour même ou après coup), comptes utilisés, mois clôturés, avec une pastille verte, orange ou rouge pour repérer qui a besoin d’un coup de main. Vous pouvez y noter vos rendez-vous (carnet de suivi, visible de vous seul) et préparer un bilan à imprimer ou enregistrer en PDF pour présenter l’activité à l’ESAT chaque trimestre ou semestre. Cet usage est annoncé aux ESAT dans leur aide. Il nécessite d’avoir exécuté atelio-v31.sql.'),
     q('Mettre à jour Atelio', 'Les nouveautés arrivent en deux temps : d’abord le script SQL (Supabase > SQL Editor), puis le dépôt du nouveau site (Netlify > Deploys), suivi d’un rechargement forcé (Ctrl + F5).')
   ];
   const sujets = role === 'moniteur' ? moniteur : (role === 'super_admin' ? editeur : admin);
